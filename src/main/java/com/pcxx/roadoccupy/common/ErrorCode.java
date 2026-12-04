@@ -8,7 +8,6 @@ public enum ErrorCode {
     OK(HttpStatus.OK, "OK", "成功"),
     INVALID_PARAM(HttpStatus.BAD_REQUEST, "INVALID_PARAM", "请求参数不合法"),
     VALIDATION_ERROR(HttpStatus.BAD_REQUEST, "VALIDATION_ERROR", "参数校验失败"),
-    OCCUPY_DEADLINE_PASSED(HttpStatus.BAD_REQUEST, "OCCUPY_DEADLINE_PASSED", "今日申请已截止，请线下与场保部沟通"),
     UNAUTHORIZED(HttpStatus.UNAUTHORIZED, "UNAUTHORIZED", "未携带访问令牌，请登录后再使用"),
     TOKEN_EXPIRED(HttpStatus.UNAUTHORIZED, "TOKEN_EXPIRED", "登录已过期，请重新登录后再使用"),
     TOKEN_INVALID(HttpStatus.UNAUTHORIZED, "TOKEN_INVALID", "登录凭证无效，请重新登录后再使用"),

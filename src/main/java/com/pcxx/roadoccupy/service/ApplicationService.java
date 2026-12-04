@@ -2,7 +2,6 @@ package com.pcxx.roadoccupy.service;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -552,7 +551,13 @@ public class ApplicationService {
         }
     }
 
-    /** 保存 / 提交前的统一校验。 */
+    /**
+     * 保存 / 提交前的统一校验。
+     *
+     * creating 区分「新建」与「编辑已有单据」。原先只有 15:30 截止那一条规则用它，
+     * 规则取消后暂时没有变量依赖它；保留参数是为了调用处语义（哪条路径是新建）
+     * 仍然显式可见，将来要恢复时间限制时不必再改 5 个调用点。
+     */
     private void validate(ApplicationSaveRequest request, UserPrincipal user, boolean creating) {
         if (!MetaData.isValidPurpose(request.getPurpose())) {
             throw ApiException.invalid("用途不在可选范围内");
@@ -592,7 +597,8 @@ public class ApplicationService {
         if (user.isManager()) {
             return;
         }
-        // 劳务端规则：只能申请次日；提交时一次只能选一段；15:30 后不再受理新的次日申请
+        // 劳务端规则：只能申请次日；提交时一次只能选一段
+        // （15:30 截止的校验已按要求取消，当天任意时间都可提交次日申请）
         LocalDate expected = LocalDate.now().plusDays(properties.getOccupy().getApplyDaysAhead());
         if (!expected.equals(request.getApplyDate())) {
             throw ApiException.invalid("劳务端仅可申请次日（" + expected + "）的占道");
@@ -600,9 +606,6 @@ public class ApplicationService {
         if (request.isSubmit()) {
             if (request.getSegments().size() > properties.getOccupy().getMaxSubmitSegments()) {
                 throw ApiException.invalid("一次只能选择一段路");
-            }
-            if (creating && !LocalTime.now().isBefore(properties.getOccupy().deadlineTime())) {
-                throw new ApiException(ErrorCode.OCCUPY_DEADLINE_PASSED);
             }
         }
     }

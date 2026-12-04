@@ -319,7 +319,7 @@ curl -s -X POST "$BASE/api/meetings/$(date -d tomorrow +%F)/confirm" \
 | 启动后无日志直接退出 | 日志编码器与 JDK8 不兼容，本项目已固定 `logstash-logback-encoder:7.2`，勿随意升级 |
 | 详情接口 500 `MultipleBagFetchException` | 不要对多个集合做 `join fetch`，已用 `default_batch_fetch_size=50` 替代 |
 | 审批报 `STATE_CONFLICT 只有待审批的申请可以审批` | 单据不是 `PENDING`（草稿/已通过/已驳回都不能审批） |
-| 15:30 后提交报 `OCCUPY_DEADLINE_PASSED` | 业务规则，非缺陷；测试可改 `app.occupy.deadline` 或直接用管理员补录 |
+| 提交次日申请报 `400 劳务端仅可申请次日` | `applyDate` 必须等于明天；提交时间已不限（15:30 截止规则于 2026-12-04 取消） |
 | `409 CONFLICT_EXISTS` | 协调会仍有冲突，前端二次确认后带 `{"force":true}` 再调 |
 | 中文乱码 | 库/表/连接串都要 `utf8mb4`，`serverTimezone=Asia/Shanghai` |
 | 单号重复 | 手工导入过数据但未同步 `business_sequence`；服务会查 `max(code)` 兜底，仍冲突则校正该表 |
