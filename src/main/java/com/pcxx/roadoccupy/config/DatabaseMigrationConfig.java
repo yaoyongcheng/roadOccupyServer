@@ -12,7 +12,7 @@ import org.springframework.context.annotation.Configuration;
 
 /**
  * 初始化 SQL 使用 ${today} / ${tomorrow} 等占位符，由启动日期动态替换，
- * 保证演示数据（昨日 / 今日 / 明日）始终相对当前日期，MySQL 与 H2 共用同一份脚本。
+ * 保证演示数据（昨日 / 今日 / 明日）始终相对当前日期。
  */
 @Configuration
 public class DatabaseMigrationConfig {

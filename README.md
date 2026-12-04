@@ -58,8 +58,7 @@ roadOccupyServer/                 # 后端工程根目录（独立于前端）
     │   ├── support/            # 时间/里程/字典/JSON 工具
     │   └── web/                # 9 个 Controller
     └── resources/
-        ├── application.yml         # 默认连 MySQL
-        ├── application-h2.yml      # 无 MySQL 时的内存库冒烟配置
+        ├── application.yml         # 数据源与业务配置（默认连 MySQL）
         ├── logback-spring.xml      # JSON 日志（含 traceId）
         └── db/migration/
             ├── V1__schema.sql      # 12 张表 + 索引 + 外键
@@ -172,23 +171,7 @@ curl -s -X POST http://localhost:8080/api/auth/login \
 
 ---
 
-## 5. 无 MySQL 时如何验证（H2）
-
-本机没装 MySQL 也能把全流程跑通：内置 `h2` profile 使用 H2 内存库（`MODE=MySQL`），**复用同一套 Flyway 脚本**，启动即建表灌数据。
-
-```bash
-JAVA_HOME='D:\jdk8' mvn spring-boot:run -Dspring-boot.run.profiles=h2
-# 或打包后：
-"D:/jdk8/bin/java.exe" -jar target/road-occupy-server.jar --spring.profiles.active=h2
-```
-
-- 内存库，进程退出数据即消失，**仅用于接口连通性与规则验证**。
-- 每次重启都是全新的演示数据（日期占位符按当天重算）。
-- H2 版本与 Flyway 的兼容告警（`Flyway 8.5.13` 仅认证到 H2 `2.1.210`）为 WARNING，不影响运行。
-
----
-
-## 6. 配置项
+## 5. 配置项
 
 `application.yml` 关键项（均可用环境变量覆盖）：
 
@@ -222,7 +205,7 @@ export SPRING_PROFILES_ACTIVE=mysql
 
 ---
 
-## 7. 数据库脚本
+## 6. 数据库脚本
 
 | 脚本 | 内容 |
 | --- | --- |
@@ -243,7 +226,7 @@ mysql -uroot -p -e "DROP DATABASE road_occupy; CREATE DATABASE road_occupy DEFAU
 
 ---
 
-## 8. 接口速查
+## 7. 接口速查
 
 完整参数、响应示例与异常码见 [`docs/03-接口文档.md`](docs/03-接口文档.md)，或直接打开 Swagger UI。
 
@@ -310,7 +293,7 @@ curl -s -X POST "$BASE/api/meetings/$(date -d tomorrow +%F)/confirm" \
 
 ---
 
-## 9. 关键业务规则（速记）
+## 8. 关键业务规则（速记）
 
 1. **劳务端只能申请次日**，当天 **15:30** 后不再受理新的次日提交（已保存的草稿仍可改）。
 2. 提交时**一次只能选一段路**（草稿最多 3 段），占道范围 **≥10m**，不得超出道路全长。
@@ -323,7 +306,7 @@ curl -s -X POST "$BASE/api/meetings/$(date -d tomorrow +%F)/confirm" \
 
 ---
 
-## 10. 日志与排查
+## 9. 日志与排查
 
 - 每个请求生成 `traceId`，返回体与响应头 `X-Request-Id` 都有，日志为 JSON（`logback-spring.xml`），可直接按 `traceId` 检索。
 - 统一响应：`{code,message,data,traceId,timestamp}`；业务失败同时给对应 HTTP 状态（400/401/403/404/409/500）。
@@ -344,7 +327,7 @@ curl -s -X POST "$BASE/api/meetings/$(date -d tomorrow +%F)/confirm" \
 
 ---
 
-## 11. 与前端联调
+## 10. 与前端联调
 
 前端工程在 `D:\HBuilderProjects\tempRoadMgmt`（Vue 3 + Vite），与本工程**没有任何代码级依赖**，联调只需两步：
 
@@ -358,7 +341,7 @@ curl -s -X POST "$BASE/api/meetings/$(date -d tomorrow +%F)/confirm" \
 
 ---
 
-## 12. 文档索引
+## 11. 文档索引
 
 | 文档 | 内容 |
 | --- | --- |
