@@ -2,6 +2,9 @@
 
 施工现场场内道路临时占道申报、审批、冲突协调与占道总图的后端服务。基于设计稿原型逆向实现，**只做后端**，不含前端页面。
 
+> **公开仓库 · 演示数据声明**
+> 本仓库为公开仓库，仅用于技术演示与学习交流。库中的人员姓名、手机号、单据、道路占用记录等业务数据**均为虚构的演示数据**，单位名称仅作场景示意；不包含任何真实项目数据、真实人员信息或生产环境凭据。演示账号密码（`1`）与 `application.yml` 中的 JWT 默认密钥、数据库默认口令均为本地开发占位值，生产部署必须通过环境变量覆盖。
+
 > **独立工程**：本目录（`D:\HBuilderProjects\roadOccupyServer`）是可单独编译、单独部署的 Maven 工程，与前端工程（`D:\HBuilderProjects\tempRoadMgmt`，Vue 3）**完全分离**，两者只通过 HTTP 接口与 CORS 配置关联，互不侵入。
 
 - 技术栈：Spring Boot 2.7.18 / Java 8 / Spring Data JPA / Spring Security + JWT / Flyway / MySQL 8.0 / springdoc-openapi
@@ -33,6 +36,8 @@
 roadOccupyServer/                 # 后端工程根目录（独立于前端）
 ├── pom.xml
 ├── README.md
+├── .github/workflows/ci.yml    # GitHub Actions：每次提交自动 mvn -B verify
+├── scripts/verify_api.py       # 全量接口验证脚本（60 项断言，需指向独立库实例）
 ├── docs/
 │   ├── 01-需求分析.md          # 页面 / 流程 / 字段 / 规则
 │   ├── 02-数据模型.md          # ER、表结构、索引、状态机、初始化数据
