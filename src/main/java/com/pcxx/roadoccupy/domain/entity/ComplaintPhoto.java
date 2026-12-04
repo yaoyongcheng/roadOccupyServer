@@ -30,8 +30,8 @@ public class ComplaintPhoto {
     @JoinColumn(name = "complaint_id", nullable = false)
     private Complaint complaint;
 
-    /** 图片地址或前端压缩后的 data URL。 */
-    @Column(name = "photo_url", nullable = false, length = 1000)
+    /** 图片地址或前端压缩后的 data URL（V4 起放宽为 MEDIUMTEXT）。 */
+    @Column(name = "photo_url", nullable = false, columnDefinition = "MEDIUMTEXT")
     private String photoUrl;
 
     @Column(name = "sort_no", nullable = false)
