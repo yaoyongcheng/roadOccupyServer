@@ -1,0 +1,99 @@
+server:
+  port: ${SERVER_PORT:8080}
+  shutdown: graceful
+  tomcat:
+    uri-encoding: UTF-8
+
+spring:
+  application:
+    name: road-occupy-server
+  profiles:
+    # 默认连 MySQL；没有 MySQL 时可用 --spring.profiles.active=h2 启动冒烟
+    active: ${SPRING_PROFILES_ACTIVE:mysql}
+  jackson:
+    default-property-inclusion: non_null
+    time-zone: Asia/Shanghai
+    serialization:
+      write-dates-as-timestamps: false
+  datasource:
+    url: jdbc:mysql://${DB_HOST:localhost}:${DB_PORT:3306}/${DB_NAME:road_occupy}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true&rewriteBatchedStatements=true
+    username: ${DB_USERNAME:root}
+    password: ${DB_PASSWORD:root}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      pool-name: road-occupy-pool
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 10000
+      idle-timeout: 600000
+      max-lifetime: 1800000
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: none
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: Asia/Shanghai
+          batch_size: 30
+        order_inserts: true
+        order_updates: true
+        default_batch_fetch_size: 50
+        format_sql: false
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+    validate-on-migrate: true
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: when_authorized
+      probes:
+        enabled: true
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+    tags-sorter: alpha
+  api-docs:
+    path: /v3/api-docs
+
+app:
+  jwt:
+    # 生产环境必须通过环境变量 JWT_SECRET 覆盖（≥32 字节）
+    secret: ${JWT_SECRET:pcxx-road-occupy-dev-secret-key-please-change-in-production}
+    access-token-minutes: ${JWT_ACCESS_MINUTES:30}
+    refresh-token-days: ${JWT_REFRESH_DAYS:7}
+    issuer: road-occupy
+  occupy:
+    deadline: "15:30"
+    apply-days-ahead: 1
+    max-segments: 3
+    max-submit-segments: 1
+    min-segment-meters: 10
+    conflict-overlap-minutes: 30
+    max-photos: 3
+    expire-scan-millis: 60000
+    expire-scan-initial-delay: 15000
+  cors:
+    allowed-origins:
+      - http://localhost:5173
+      - http://127.0.0.1:5173
+      - http://localhost:4173
+      - http://127.0.0.1:4173
+    max-age-seconds: 3600
+
+logging:
+  level:
+    root: INFO
+    com.pcxx.roadoccupy: INFO
+    org.hibernate.SQL: WARN
+    org.springframework.security: WARN
