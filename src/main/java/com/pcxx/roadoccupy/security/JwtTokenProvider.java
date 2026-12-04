@@ -45,7 +45,7 @@ public class JwtTokenProvider {
 
     public String createAccessToken(UserPrincipal principal) {
         Date now = new Date();
-        Date expiry = new Date(now.getTime() + properties.getJwt().getAccessTokenMinutes() * 60_000L);
+        Date expiry = new Date(now.getTime() + properties.getJwt().getAccessTokenDays() * 86_400_000L);
         return Jwts.builder()
                 .setSubject(String.valueOf(principal.getId()))
                 .setIssuer(properties.getJwt().getIssuer())
@@ -67,7 +67,7 @@ public class JwtTokenProvider {
     }
 
     public long accessTokenSeconds() {
-        return properties.getJwt().getAccessTokenMinutes() * 60L;
+        return properties.getJwt().getAccessTokenDays() * 86_400L;
     }
 
     /** 生成刷新令牌原文，只返回给客户端一次，服务端仅保存 SHA-256 摘要。 */

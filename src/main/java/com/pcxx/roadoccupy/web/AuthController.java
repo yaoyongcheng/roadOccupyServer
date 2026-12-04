@@ -43,7 +43,7 @@ public class AuthController {
         return ApiResponse.ok(authService.refresh(request.getRefreshToken()));
     }
 
-    @Operation(summary = "登出，吊销当前账号所有刷新令牌")
+    @Operation(summary = "登出，吊销当前账号所有刷新令牌（无有效令牌时幂等返回成功）")
     @PostMapping("/logout")
     public ApiResponse<Void> logout(@AuthenticationPrincipal UserPrincipal principal) {
         authService.logout(principal);

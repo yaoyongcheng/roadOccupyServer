@@ -24,8 +24,10 @@ public class AppProperties {
     public static class Jwt {
         /** HS256 密钥，长度至少 32 字节。生产通过环境变量 JWT_SECRET 注入。 */
         private String secret = "pcxx-road-occupy-dev-secret-key-please-change-in-production";
-        private int accessTokenMinutes = 30;
-        private int refreshTokenDays = 7;
+        /** 访问令牌有效期（天），默认 30 天（1 个月）。 */
+        private int accessTokenDays = 30;
+        /** 刷新令牌有效期（天），与访问令牌同步过期。 */
+        private int refreshTokenDays = 30;
         private String issuer = "road-occupy";
     }
 

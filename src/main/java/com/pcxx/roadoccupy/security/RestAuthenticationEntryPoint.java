@@ -14,7 +14,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pcxx.roadoccupy.common.ApiResponse;
 import com.pcxx.roadoccupy.common.ErrorCode;
 
-/** 未携带有效令牌时返回统一的 401 JSON，而不是默认登录页跳转。 */
+/**
+ * 未通过令牌校验时返回统一的 401 JSON，而不是默认登录页跳转。
+ * 文案按失败原因区分：未携带 / 已过期 / 无效，均提示用户重新登录。
+ */
 @Component
 public class RestAuthenticationEntryPoint implements AuthenticationEntryPoint {
 
@@ -27,10 +30,11 @@ public class RestAuthenticationEntryPoint implements AuthenticationEntryPoint {
     @Override
     public void commence(HttpServletRequest request, HttpServletResponse response,
             AuthenticationException authException) throws IOException {
+        ErrorCode errorCode = AuthFailure.of(request).getErrorCode();
         response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
         response.setContentType(MediaType.APPLICATION_JSON_VALUE);
         response.setCharacterEncoding("UTF-8");
         objectMapper.writeValue(response.getWriter(),
-                ApiResponse.fail(ErrorCode.UNAUTHORIZED, ErrorCode.UNAUTHORIZED.getDefaultMessage(), null));
+                ApiResponse.fail(errorCode, errorCode.getDefaultMessage(), null));
     }
 }

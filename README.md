@@ -17,7 +17,7 @@
 
 | 模块 | 能力 |
 | --- | --- |
-| 认证 | 账号密码登录、JWT 访问令牌（30 分钟）、刷新令牌轮换（7 天）、登出吊销 |
+| 认证 | 账号密码登录、JWT 访问令牌（**30 天**）、刷新令牌轮换（30 天）、登出吊销；除登录/登出/刷新外所有业务接口强制校验令牌 |
 | 占道申请 | 新建 / 存草稿 / 提交 / 修改 / 撤回 / 重提、列表筛选与分页、详情、冲突命中 |
 | 审批（管理端） | 通过 / 驳回 / 修改后通过（留调整说明）/ 编辑不改状态 / 取消占道 / 现场补录 |
 | 冲突 | 同日 + 路段交集 + 重叠 ≥30 分钟判定，分「严重 / 一般」，按路段分组 |
@@ -183,8 +183,8 @@ curl -s -X POST http://localhost:8080/api/auth/login \
 | `spring.jpa.hibernate.ddl-auto` | `none` | 表结构只由 Flyway 管 |
 | `spring.flyway.enabled` | `true` | 关闭后不会自动建表 |
 | `app.jwt.secret` | 开发默认值 | **生产必须用 `JWT_SECRET` 覆盖，≥32 字节** |
-| `app.jwt.access-token-minutes` | `30` | 访问令牌有效期 |
-| `app.jwt.refresh-token-days` | `7` | 刷新令牌有效期 |
+| `app.jwt.access-token-days` | `30` | 访问令牌有效期（天），`JWT_ACCESS_DAYS` 覆盖 |
+| `app.jwt.refresh-token-days` | `30` | 刷新令牌有效期（天），`JWT_REFRESH_DAYS` 覆盖 |
 | `app.occupy.deadline` | `"15:30"` | 次日申请当日截止时间 |
 | `app.occupy.apply-days-ahead` | `1` | 劳务端只可申请次日 |
 | `app.occupy.max-segments` | `3` | 单张草稿最多路段数 |

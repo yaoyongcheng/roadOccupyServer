@@ -76,6 +76,11 @@ public class AuthService {
 
     @Transactional
     public void logout(UserPrincipal principal) {
+        if (principal == null) {
+            // 登出是幂等操作：令牌已过期或未携带时无需吊销，由客户端清除本地状态即可
+            log.debug("登出请求未携带有效令牌，按幂等处理直接返回成功");
+            return;
+        }
         List<RefreshToken> tokens = refreshTokenRepository.findByUserIdAndRevokedFalse(principal.getId());
         for (RefreshToken token : tokens) {
             token.setRevoked(true);
