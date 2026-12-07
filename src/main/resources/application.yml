@@ -92,6 +92,21 @@ app:
       - http://localhost:4173
       - http://127.0.0.1:4173
     max-age-seconds: 3600
+  integration:
+    # 外部系统凭据的加密密钥（AES-128-GCM）。生产必须用环境变量覆盖，
+    # 支持 base64: 前缀的 16 字节原始密钥，否则按 SHA-256 取前 16 字节派生。
+    enc-key: ${INTEGRATION_ENC_KEY:pcxx-road-occupy-integration-dev-key-please-change}
+    # 厂区地图源（武汉楚能二期项目）在凭据表中的系统标识
+    map-system-code: ${INTEGRATION_MAP_SYSTEM_CODE:CHUNENG_MAP}
+    # 源系统接口地址：地图数据在 8088（map 服务），登录鉴权在 8081（user 服务）
+    map-api-base: ${INTEGRATION_MAP_API_BASE:http://115.159.67.12:8088}
+    map-auth-base: ${INTEGRATION_MAP_AUTH_BASE:http://115.159.67.12:8081}
+    # 目标项目与版本：武汉楚能二期项目 / v6（「占道系统测试」）
+    map-project-id: ${INTEGRATION_MAP_PROJECT_ID:P000000086}
+    map-version-id: ${INTEGRATION_MAP_VERSION_ID:166}
+    # 地图数据缓存 10 分钟；拉取失败后 60 秒内直接用本地兜底，避免页面被外网超时拖住
+    map-cache-seconds: ${INTEGRATION_MAP_CACHE_SECONDS:600}
+    map-failure-cooldown-seconds: ${INTEGRATION_MAP_FAILURE_COOLDOWN:60}
 
 logging:
   level:

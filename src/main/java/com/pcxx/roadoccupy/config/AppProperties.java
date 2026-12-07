@@ -18,6 +18,7 @@ public class AppProperties {
     private Jwt jwt = new Jwt();
     private Occupy occupy = new Occupy();
     private Cors cors = new Cors();
+    private Integration integration = new Integration();
 
     @Getter
     @Setter
@@ -61,5 +62,38 @@ public class AppProperties {
     public static class Cors {
         private List<String> allowedOrigins = new ArrayList<>();
         private long maxAgeSeconds = 3600;
+    }
+
+    /** 外部系统集成（凭据加密与地图源标识）。 */
+    @Getter
+    @Setter
+    public static class Integration {
+        /**
+         * 外部凭据的 AES-128-GCM 密钥。
+         * 生产必须用环境变量 INTEGRATION_ENC_KEY 覆盖；支持 {@code base64:} 前缀的 16 字节原始密钥，
+         * 否则按 SHA-256 截取前 16 字节派生。密钥变更会导致已存密文无法解密，需重新写入凭据。
+         */
+        private String encKey = "pcxx-road-occupy-integration-dev-key-please-change";
+
+        /** 厂区地图源在凭据表中的系统标识。 */
+        private String mapSystemCode = "CHUNENG_MAP";
+
+        /** 地图数据接口基址（源系统 map 服务，默认端口 8088）。 */
+        private String mapApiBase = "http://115.159.67.12:8088";
+
+        /** 登录鉴权接口基址（源系统 user 服务，默认端口 8081）。 */
+        private String mapAuthBase = "http://115.159.67.12:8081";
+
+        /** 源系统项目 id（武汉楚能二期项目）。 */
+        private String mapProjectId = "P000000086";
+
+        /** 源系统地图版本 id（v6）。 */
+        private long mapVersionId = 166L;
+
+        /** 源系统地图缓存秒数，避免每次打开页面都去登录拉数据。 */
+        private long mapCacheSeconds = 600L;
+
+        /** 拉取失败后的冷却秒数，期间直接用本地兜底数据，避免页面被外网超时拖住。 */
+        private long mapFailureCooldownSeconds = 60L;
     }
 }

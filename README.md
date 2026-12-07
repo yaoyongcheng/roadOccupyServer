@@ -194,6 +194,14 @@ curl -s -X POST http://localhost:8080/api/auth/login \
 | `app.occupy.max-photos` | `3` | 投诉照片上限 |
 | `app.occupy.expire-scan-millis` | `60000` | 到期扫描间隔（15s 后首次执行） |
 | `app.cors.allowed-origins` | `localhost:5173`、`localhost:4173` | 前端开发服务器来源 |
+| `app.integration.enc-key` | 开发默认值 | 外部凭据 AES-128-GCM 密钥，**生产必须用 `INTEGRATION_ENC_KEY` 覆盖**；支持 `base64:` 前缀的 16 字节原始密钥 |
+| `app.integration.map-system-code` | `CHUNENG_MAP` | 地图源在凭据表中的系统标识 |
+| `app.integration.map-api-base` | `http://115.159.67.12:8088` | 源系统地图数据接口 |
+| `app.integration.map-auth-base` | `http://115.159.67.12:8081` | 源系统登录鉴权接口 |
+| `app.integration.map-project-id` | `P000000086` | 武汉楚能二期项目 |
+| `app.integration.map-version-id` | `166` | 地图版本 v6 |
+| `app.integration.map-cache-seconds` | `600` | 地图数据缓存秒数 |
+| `app.integration.map-failure-cooldown-seconds` | `60` | 拉取失败后的冷却秒数，期间用本地兜底 |
 
 生产环境至少覆盖：
 
@@ -201,7 +209,16 @@ curl -s -X POST http://localhost:8080/api/auth/login \
 export JWT_SECRET='<32字节以上的随机字符串>'
 export DB_PASSWORD='<强密码>'
 export SPRING_PROFILES_ACTIVE=mysql
+export INTEGRATION_ENC_KEY='<外部凭据加密密钥>'
 ```
+
+### 外部系统凭据（武汉楚能二期地图源）
+
+- 凭据只以密文存 `external_credential` 表（`v1:Base64(IV‖密文‖Tag)`，AES-128-GCM，随机 IV），库里查不到明文。
+- 写入：`PUT /api/integrations/credentials/CHUNENG_MAP`（仅 `MANAGER`），请求体含明文，服务端落库前即加密，响应只回账号掩码。
+- 读取：`GET /api/integrations/credentials/CHUNENG_MAP` 回状态与掩码；需要明文时显式 `?reveal=true`，服务端写审计日志（记录操作人/系统/场景，不记录凭据）。
+- 地图接口按缓存周期解密调用源系统，用完即弃，不缓存明文、不写日志。
+- 密钥变更会导致已有密文无法解密，此时重新 `PUT` 一次凭据即可。
 
 ---
 

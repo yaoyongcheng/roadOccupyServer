@@ -31,14 +31,17 @@ public class MapService {
 
     private final SiteMapBaseRepository siteMapBaseRepository;
     private final RoadCatalog roadCatalog;
+    private final SourceMapService sourceMapService;
     private final ApplicationRepository applicationRepository;
     private final ConflictService conflictService;
     private final JsonCodec jsonCodec;
 
     public MapService(SiteMapBaseRepository siteMapBaseRepository, RoadCatalog roadCatalog,
-            ApplicationRepository applicationRepository, ConflictService conflictService, JsonCodec jsonCodec) {
+            SourceMapService sourceMapService, ApplicationRepository applicationRepository,
+            ConflictService conflictService, JsonCodec jsonCodec) {
         this.siteMapBaseRepository = siteMapBaseRepository;
         this.roadCatalog = roadCatalog;
+        this.sourceMapService = sourceMapService;
         this.applicationRepository = applicationRepository;
         this.conflictService = conflictService;
         this.jsonCodec = jsonCodec;
@@ -47,6 +50,11 @@ public class MapService {
     /** 底图 + 道路要素（供前端画布渲染和选路）。 */
     @Transactional(readOnly = true)
     public MapSiteVO site() {
+        // 优先用源系统（武汉楚能二期 v6）的实时地图；拉不到时回退本地设计稿底图
+        SourceMapService.Snapshot snapshot = sourceMapService.snapshot();
+        if (snapshot != null) {
+            return snapshot.site;
+        }
         SiteMapBase base = siteMapBaseRepository.findById(1L).orElse(null);
         List<MapSiteVO.Feature> features = new ArrayList<>();
         for (Road road : roadCatalog.all()) {
