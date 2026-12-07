@@ -1,6 +1,7 @@
 package com.pcxx.roadoccupy.service;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 
 import org.slf4j.Logger;
@@ -107,9 +108,24 @@ public class SourceMapService {
                         .content(projection.svg)
                         .build())
                 .features(MapProjector.features(projection.roads, jsonCodec))
+                .labels(labelsOf(projection.labels))
                 .build();
         log.info("源系统 v6 地图已转换：地块 {}、道路 {}、点位 {}、视口 400×{}", projection.polygonCount,
                 projection.roads.size(), projection.pointCount, projection.viewH);
         return new Snapshot(site, projection.roads);
+    }
+
+    private static List<MapSiteVO.Label> labelsOf(List<MapProjector.MapLabel> source) {
+        List<MapSiteVO.Label> labels = new ArrayList<>();
+        for (MapProjector.MapLabel label : source) {
+            labels.add(MapSiteVO.Label.builder()
+                    .name(label.name)
+                    .x(label.x)
+                    .y(label.y)
+                    .w(label.w)
+                    .h(label.h)
+                    .build());
+        }
+        return labels;
     }
 }

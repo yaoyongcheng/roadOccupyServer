@@ -27,6 +27,26 @@ public class MapSiteVO {
     @Builder.Default
     private List<Feature> features = new ArrayList<>();
 
+    /**
+     * 建筑名标签：锚点（落在建筑内部）+ 建筑外接框尺寸。
+     * <p>前端画布按「固定屏幕字号」围绕锚点绘制，放大缩小时字号不变、位置不漂。
+     */
+    @Builder.Default
+    private List<Label> labels = new ArrayList<>();
+
+    @Getter
+    @Setter
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class Label {
+        private String name;
+        private double x;
+        private double y;
+        private double w;
+        private double h;
+    }
+
     @Getter
     @Setter
     @Builder

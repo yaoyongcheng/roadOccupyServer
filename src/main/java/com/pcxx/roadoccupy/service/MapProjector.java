@@ -37,8 +37,17 @@ public final class MapProjector {
      * 「5#电解液储存库南路」这类南北向路段在图上就是竖直的，与容器边框平行。
      */
     private static final double ROTATE_DEG = 26d;
-    /** 建筑名字号（视口单位）：源系统是青蓝色小字，手机端要再放大一档才看得清。 */
+    /**
+     * 建筑名字号（视口单位）：只用于写进底图 SVG 的那一层。
+     * <p>底图 SVG 还会被拿去合成分享图片（按 800 宽渲染），那里需要字号跟着图一起缩放；
+     * 前端画布上则由叠加层按「固定屏幕字号」重绘（见 MapLabel），两者样式一致。
+     */
     private static final double LABEL_SIZE = 7.6d;
+    /** 建筑名颜色：源系统的浅蓝，底图与前端叠加层共用同一个色值。 */
+    public static final String LABEL_COLOR = "#3FA5C6";
+    /** 建筑名字体：和源系统一致的中文黑体族，粗细用 500，避免小字发糊。 */
+    public static final String LABEL_FONT =
+            "-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif";
     /** 1 度纬度约 110540 米；经度按 cos(纬度) 收缩。 */
     private static final double METERS_PER_LAT = 110540d;
     private static final double METERS_PER_LNG = 111320d;
@@ -58,6 +67,8 @@ public final class MapProjector {
         public List<Road> roads = new ArrayList<>();
         public List<Parcel> parcels = new ArrayList<>();
         public List<SourcePoint> points = new ArrayList<>();
+        /** 建筑名标签（锚点 + 可用区域），前端叠加层按固定屏幕字号绘制。 */
+        public List<MapLabel> labels = new ArrayList<>();
         public int polygonCount;
         public int lineCount;
         public int pointCount;
@@ -74,6 +85,22 @@ public final class MapProjector {
         public String fill = "#F4F6F8";
         public String frame = "#D9DEE6";
         public double frameWidth = 0.9d;
+    }
+
+    /**
+     * 建筑名标签：只给出「锚点 + 可用区域」，字号由前端决定。
+     * <p>锚点保证落在建筑面内部（凹形 / L 形建筑也不会跑到楼外），前端围绕锚点
+     * 按固定屏幕字号绘制，放大缩小时不会漂到隔壁楼上；w/h 是建筑外接框尺寸，
+     * 前端据此换行或适度收敛字号，保证名字还压在自己这栋楼里。
+     */
+    public static class MapLabel {
+        public String name;
+        /** 锚点（视口坐标，建筑内部点）。 */
+        public double x;
+        public double y;
+        /** 建筑外接框宽高（视口单位），供前端判断可用排版空间。 */
+        public double w;
+        public double h;
     }
 
     /** 源系统点位：type=0 是路名标注，其余为业务点位。 */
@@ -353,8 +380,154 @@ public final class MapProjector {
             result.roads.add(road);
         }
 
-        result.svg = buildSvg(polygons, lines, projector, (int) VIEW_W, viewH);
+        result.labels = buildingLabels(polygons, (int) VIEW_W, viewH);
+        result.svg = buildSvg(polygons, lines, projector, (int) VIEW_W, viewH, result.labels);
         return result;
+    }
+
+    /**
+     * 建筑名标签计算：按面积从大到小依次放，和已放好的标签撞得太狠就跳过，避免密处堆字。
+     * <p>底图 SVG 与前端叠加层共用这一份结果，保证两边标的建筑、落点完全一致；
+     * 库里的快照只有投影后的面坐标，所以这里只吃 {@link Parcel} 而不碰原始经纬度。
+     */
+    public static List<MapLabel> buildingLabels(List<Parcel> polygons, int viewW, int viewH) {
+        List<Parcel> named = new ArrayList<>();
+        for (Parcel parcel : polygons) {
+            if (parcel.name != null && !parcel.name.trim().isEmpty() && !parcel.name.startsWith("区块")) {
+                named.add(parcel);
+            }
+        }
+        named.sort(Comparator.comparingDouble((Parcel p) -> boxArea(p.projected)).reversed());
+
+        List<MapLabel> labels = new ArrayList<>();
+        List<double[]> placed = new ArrayList<>();
+        for (Parcel parcel : named) {
+            if (parcel.projected == null || parcel.projected.size() < 3) {
+                continue;
+            }
+            double[] b = boxOf(parcel.projected);
+            // 零星小面（几平米的机位、井盖之类）不标，否则满屏碎字
+            if (b[2] < 10d || b[3] < 7d) {
+                continue;
+            }
+            double[] anchor = interiorPoint(parcel.projected, b);
+            // 锚点已经跑到画面外（建筑主体被裁掉）就不标，避免名字孤零零贴在边上
+            if (anchor[0] < 0d || anchor[0] > viewW || anchor[1] < 0d || anchor[1] > viewH) {
+                continue;
+            }
+            double textW = labelWidth(parcel.name, LABEL_SIZE);
+            double textH = LABEL_SIZE * 1.15d;
+            boolean crowded = false;
+            for (double[] other : placed) {
+                double dx = Math.abs(other[0] - anchor[0]) * 2 / (other[2] + textW);
+                double dy = Math.abs(other[1] - anchor[1]) * 2 / (other[3] + textH);
+                // 两个方向都重叠超过一半才算撞上，允许标签互相轻微擦边
+                if (dx < 0.5d && dy < 0.5d) {
+                    crowded = true;
+                    break;
+                }
+            }
+            if (crowded) {
+                continue;
+            }
+            placed.add(new double[] {anchor[0], anchor[1], textW, textH});
+
+            MapLabel label = new MapLabel();
+            label.name = parcel.name;
+            label.x = round(anchor[0]);
+            label.y = round(anchor[1]);
+            label.w = round(b[2]);
+            label.h = round(b[3]);
+            labels.add(label);
+        }
+        return labels;
+    }
+
+    /**
+     * 建筑内部落点：优先取面积重心（比外接框中心更贴近楼体），
+     * 重心落在楼外时（凹形 / L 形建筑）再在框内网格搜「离墙最远」的内部点。
+     */
+    private static double[] interiorPoint(List<double[]> pts, double[] box) {
+        double[] centroid = centroidOf(pts);
+        if (contains(pts, centroid[0], centroid[1])) {
+            return centroid;
+        }
+        double cx = box[4];
+        double cy = box[5];
+        if (contains(pts, cx, cy)) {
+            return new double[] {cx, cy};
+        }
+        int steps = 12;
+        double bestScore = -1d;
+        double bx = cx;
+        double by = cy;
+        for (int i = 0; i < steps; i += 1) {
+            for (int j = 0; j < steps; j += 1) {
+                double x = box[0] + (i + 0.5d) * box[2] / steps;
+                double y = box[1] + (j + 0.5d) * box[3] / steps;
+                if (!contains(pts, x, y)) {
+                    continue;
+                }
+                double score = edgeDistance(pts, x, y);
+                if (score > bestScore) {
+                    bestScore = score;
+                    bx = x;
+                    by = y;
+                }
+            }
+        }
+        return new double[] {bx, by};
+    }
+
+    /** 多边形面积重心。 */
+    private static double[] centroidOf(List<double[]> pts) {
+        double area = 0d;
+        double sx = 0d;
+        double sy = 0d;
+        for (int i = 0; i < pts.size(); i += 1) {
+            double[] a = pts.get(i);
+            double[] b = pts.get((i + 1) % pts.size());
+            double cross = a[0] * b[1] - b[0] * a[1];
+            area += cross;
+            sx += (a[0] + b[0]) * cross;
+            sy += (a[1] + b[1]) * cross;
+        }
+        if (Math.abs(area) < 1e-9) {
+            return new double[] {boxOf(pts)[4], boxOf(pts)[5]};
+        }
+        return new double[] {sx / (3d * area), sy / (3d * area)};
+    }
+
+    /** 射线法判断点是否在多边形内。 */
+    private static boolean contains(List<double[]> pts, double x, double y) {
+        boolean inside = false;
+        for (int i = 0, j = pts.size() - 1; i < pts.size(); j = i, i += 1) {
+            double xi = pts.get(i)[0];
+            double yi = pts.get(i)[1];
+            double xj = pts.get(j)[0];
+            double yj = pts.get(j)[1];
+            if ((yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
+                inside = !inside;
+            }
+        }
+        return inside;
+    }
+
+    /** 点到多边形各边的最短距离，用于挑「尽量居中」的落点。 */
+    private static double edgeDistance(List<double[]> pts, double x, double y) {
+        double best = Double.MAX_VALUE;
+        for (int i = 0, j = pts.size() - 1; i < pts.size(); j = i, i += 1) {
+            double x1 = pts.get(j)[0];
+            double y1 = pts.get(j)[1];
+            double x2 = pts.get(i)[0];
+            double y2 = pts.get(i)[1];
+            double dx = x2 - x1;
+            double dy = y2 - y1;
+            double len2 = dx * dx + dy * dy;
+            double t = len2 == 0d ? 0d : Math.max(0d, Math.min(1d, ((x - x1) * dx + (y - y1) * dy) / len2));
+            best = Math.min(best, Math.hypot(x - (x1 + t * dx), y - (y1 + t * dy)));
+        }
+        return best;
     }
 
     /** 要素转 MapSiteVO（只有道路会进前端地图接口，地块与点位随底图 SVG 呈现）。 */
@@ -485,7 +658,7 @@ public final class MapProjector {
      * 前端选中路段时再单独标。
      */
     private static String buildSvg(List<Parcel> polygons, List<LineShape> lines, Projector projector, int viewW,
-            int viewH) {
+            int viewH, List<MapLabel> labels) {
         StringBuilder svg = new StringBuilder(48000);
         svg.append("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ").append(viewW).append(' ')
                 .append(viewH).append("\">");
@@ -533,45 +706,18 @@ public final class MapProjector {
         }
         svg.append("</g>");
 
-        // 建筑名：源系统把每个厂房的名称直接压在地块中间（青蓝色、无描边、可溢出外框），
-        // 按面积从大到小依次放，和已放好的标签撞得太狠就跳过，避免密处堆字
-        svg.append("<g class=\"labels\" font-family=\"-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif\"")
-                .append(" fill=\"#3FA5C6\" text-anchor=\"middle\">");
-        List<Parcel> named = new ArrayList<>();
-        for (Parcel parcel : polygons) {
-            if (!parcel.name.startsWith("区块")) {
-                named.add(parcel);
-            }
-        }
-        named.sort(Comparator.comparingDouble((Parcel p) -> boxArea(p.projected)).reversed());
-        List<double[]> placed = new ArrayList<>();
-        for (Parcel parcel : named) {
-            double[] b = boxOf(parcel.projected);
-            // 零星小面（几平米的机位、井盖之类）不标，否则满屏碎字
-            if (b[2] < 10d || b[3] < 7d) {
-                continue;
-            }
-            double cx = Math.min(Math.max(b[4], 10d), viewW - 10d);
-            double cy = Math.min(Math.max(b[5], 8d), viewH - 6d);
-            double textW = labelWidth(parcel.name, LABEL_SIZE);
-            double textH = LABEL_SIZE * 1.15d;
-            boolean crowded = false;
-            for (double[] other : placed) {
-                double dx = Math.abs(other[0] - cx) * 2 / (other[2] + textW);
-                double dy = Math.abs(other[1] - cy) * 2 / (other[3] + textH);
-                // 两个方向都重叠超过一半才算撞上，允许标签互相轻微擦边
-                if (dx < 0.5d && dy < 0.5d) {
-                    crowded = true;
-                    break;
-                }
-            }
-            if (crowded) {
-                continue;
-            }
-            placed.add(new double[] {cx, cy, textW, textH});
-            svg.append("<text x=\"").append(fmt(round(cx))).append("\" y=\"")
-                    .append(fmt(round(cy + LABEL_SIZE / 3))).append("\" font-size=\"").append(fmt(LABEL_SIZE))
-                    .append("\">").append(parcel.name).append("</text>");
+        // 建筑名：源系统把每个厂房的名称直接压在地块中间（青蓝色小字）。
+        // 这一层只用于「底图 SVG 拿去合成分享图片」——画布里由前端叠加层按固定屏幕字号重绘，
+        // 两边用的是同一份 buildingLabels 结果，标的建筑和落点完全一致。
+        // 字号 / 颜色 / 字体集中写在这里，导出图与画布观感统一。
+        svg.append("<g class=\"labels\" fill=\"").append(LABEL_COLOR)
+                .append("\" font-family=\"").append(LABEL_FONT)
+                .append("\" font-size=\"").append(fmt(LABEL_SIZE))
+                .append("\" font-weight=\"500\" text-anchor=\"middle\">");
+        for (MapLabel label : labels) {
+            svg.append("<text class=\"bld-label\" x=\"").append(fmt(label.x)).append("\" y=\"")
+                    .append(fmt(round(label.y + LABEL_SIZE * 0.34d))).append("\" font-size=\"")
+                    .append(fmt(LABEL_SIZE)).append("\">").append(label.name).append("</text>");
         }
         svg.append("</g>");
 

@@ -128,6 +128,23 @@ public class MapSnapshotService {
             roads.add(road);
         }
 
+        // 建筑名标签：库里存着每栋楼投影后的面坐标，读出来算「落在楼内的锚点」，
+        // 不需要为了改标签样式重新从源系统同步一次。
+        List<MapProjector.Parcel> parcels = new ArrayList<>();
+        for (MapSnapshotFeature feature : featureRepository
+                .findBySnapshotIdAndFeatureTypeOrderBySortNoAsc(row.getId(), "PARCEL")) {
+            List<double[]> projected = toPoints(jsonCodec.readRaw(feature.getGeometryJson()));
+            if (projected.size() < 3) {
+                continue;
+            }
+            MapProjector.Parcel parcel = new MapProjector.Parcel();
+            parcel.sourceId = feature.getSourceId() == null ? 0L : feature.getSourceId();
+            parcel.name = feature.getName() == null ? "" : feature.getName();
+            parcel.zIndex = feature.getZIndex() == null ? 0 : feature.getZIndex();
+            parcel.projected = projected;
+            parcels.add(parcel);
+        }
+
         MapSiteVO site = MapSiteVO.builder()
                 .version(row.getVersionName() == null ? "v6" : row.getVersionName())
                 .generator("v6-db")
@@ -139,8 +156,44 @@ public class MapSnapshotService {
                         .content(row.getBaseSvg())
                         .build())
                 .features(MapProjector.features(roads, jsonCodec))
+                .labels(labelsOf(parcels, row.getViewW(), row.getViewH()))
                 .build();
         return new DbSnapshot(site, roads);
+    }
+
+    /** 库里的面坐标（[[x,y],...]）→ double[][]，兼容整数值被解析成 Integer 的情况。 */
+    private static List<double[]> toPoints(Object raw) {
+        List<double[]> out = new ArrayList<>();
+        if (!(raw instanceof List)) {
+            return out;
+        }
+        for (Object item : (List<?>) raw) {
+            if (!(item instanceof List) || ((List<?>) item).size() < 2) {
+                continue;
+            }
+            List<?> pair = (List<?>) item;
+            if (pair.get(0) instanceof Number && pair.get(1) instanceof Number) {
+                out.add(new double[] {((Number) pair.get(0)).doubleValue(), ((Number) pair.get(1)).doubleValue()});
+            }
+        }
+        return out;
+    }
+
+    private static List<MapSiteVO.Label> labelsOf(List<MapProjector.Parcel> parcels, Integer viewW, Integer viewH) {
+        List<MapSiteVO.Label> labels = new ArrayList<>();
+        if (parcels.isEmpty() || viewW == null || viewH == null || viewW <= 0 || viewH <= 0) {
+            return labels;
+        }
+        for (MapProjector.MapLabel label : MapProjector.buildingLabels(parcels, viewW, viewH)) {
+            labels.add(MapSiteVO.Label.builder()
+                    .name(label.name)
+                    .x(label.x)
+                    .y(label.y)
+                    .w(label.w)
+                    .h(label.h)
+                    .build());
+        }
+        return labels;
     }
 
     /** 当前快照概要；没有快照返回 null。 */
