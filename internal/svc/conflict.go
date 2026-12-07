@@ -1,0 +1,259 @@
+package svc
+
+import (
+	"context"
+	"sort"
+
+	"roadoccupy.local/server/internal/config"
+	"roadoccupy.local/server/internal/core"
+	"roadoccupy.local/server/internal/data"
+)
+
+// ConflictService 冲突引擎（与 Java 侧 ConflictService 一致）：
+// 同一日期 + 占用道路有交集 + 时间重叠 ≥ 30 分钟，且两张单均为待审批/已通过，即判冲突；
+// 双方在该路段均为全幅 → 严重，其余 → 一般。冲突不阻断提交，留给协调会处理。
+type ConflictService struct {
+	store      *data.Store
+	roads      *RoadCatalog
+	properties *config.Config
+}
+
+func NewConflictService(store *data.Store, roads *RoadCatalog, cfg *config.Config) *ConflictService {
+	return &ConflictService{store: store, roads: roads, properties: cfg}
+}
+
+// OpenStatuses 参与冲突判定的状态：待审批、已通过。
+func OpenStatuses() []core.AppStatus {
+	return []core.AppStatus{core.StatusPending, core.StatusApproved}
+}
+
+// Hits 单张单据对外的冲突命中列表。
+func (s *ConflictService) Hits(ctx context.Context, self *core.Application) ([]core.ConflictHitVO, error) {
+	if self.ApplyDate.IsZero() {
+		return []core.ConflictHitVO{}, nil
+	}
+	pool, err := s.Pool(ctx, self.ApplyDate)
+	if err != nil {
+		return nil, err
+	}
+	return s.HitsIn(ctx, self, pool)
+}
+
+// HitsIn 在给定候选池内判定冲突（列表页批量读池后用这个，避免 N+1）。
+func (s *ConflictService) HitsIn(ctx context.Context, self *core.Application, pool []*core.Application) ([]core.ConflictHitVO, error) {
+	hits := make([]core.ConflictHitVO, 0)
+	if len(self.Segments) == 0 {
+		return hits, nil
+	}
+	threshold := s.properties.Occupy.ConflictOverlapMinutes
+	for _, other := range pool {
+		if other.ID != 0 && other.ID == self.ID {
+			continue
+		}
+		if !other.Status.IsOpen() {
+			continue
+		}
+		if other.ApplyDate != self.ApplyDate {
+			continue
+		}
+		for _, segment := range self.Segments {
+			otherType, ok := other.TypeOn(segment.FeatureID)
+			if !ok {
+				continue
+			}
+			overlap := core.OverlapMinutes(self.StartTime, self.EndTime, other.StartTime, other.EndTime)
+			if overlap < threshold {
+				continue
+			}
+			severity := core.SeverityGeneral
+			if segment.OccupyType == core.OccupyFull && otherType == core.OccupyFull {
+				severity = core.SeveritySevere
+			}
+			roadName := segment.FeatureID
+			if road, err := s.roads.Find(ctx, segment.FeatureID); err != nil {
+				return nil, err
+			} else if road != nil {
+				roadName = road.Name
+			}
+			hits = append(hits, core.ConflictHitVO{
+				OtherID:        other.ID,
+				OtherCode:      other.Code,
+				FeatureID:      segment.FeatureID,
+				RoadName:       roadName,
+				Severity:       string(severity),
+				SeverityLabel:  severity.Label(),
+				OverlapMinutes: overlap,
+				OtherUnit:      other.ApplicantUnit,
+				OtherPurpose:   other.Purpose,
+				OtherTime:      core.PeriodLabel(other.StartTime, other.EndTime),
+				OtherType:      otherType.Label(),
+				SelfTime:       core.PeriodLabel(self.StartTime, self.EndTime),
+			})
+		}
+	}
+	// 严重冲突优先，其次重叠时长倒序
+	sort.SliceStable(hits, func(i, j int) bool {
+		severeI := hits[i].Severity == string(core.SeveritySevere)
+		severeJ := hits[j].Severity == string(core.SeveritySevere)
+		if severeI != severeJ {
+			return severeI
+		}
+		return hits[i].OverlapMinutes > hits[j].OverlapMinutes
+	})
+	return hits, nil
+}
+
+// IsConflicting 是否与池内任一单据冲突。
+func (s *ConflictService) IsConflicting(ctx context.Context, self *core.Application, pool []*core.Application) (bool, error) {
+	hits, err := s.HitsIn(ctx, self, pool)
+	if err != nil {
+		return false, err
+	}
+	return len(hits) > 0, nil
+}
+
+// Groups 某一天的全部冲突分组（协调会 / 冲突对比 / 管理端列表标记）。
+func (s *ConflictService) Groups(ctx context.Context, date core.Date) ([]core.ConflictGroup, error) {
+	pool, err := s.Pool(ctx, date)
+	if err != nil {
+		return nil, err
+	}
+	return s.GroupsIn(ctx, date, pool), nil
+}
+
+// GroupsIn 在给定候选池内做冲突分组。
+func (s *ConflictService) GroupsIn(ctx context.Context, date core.Date, pool []*core.Application) []core.ConflictGroup {
+	buckets := make(map[string][]*core.Application)
+	order := make([]string, 0, len(pool))
+	for _, app := range pool {
+		if !app.Status.IsOpen() {
+			continue
+		}
+		seen := make(map[string]bool, len(app.Segments))
+		for _, segment := range app.Segments {
+			if seen[segment.FeatureID] {
+				continue
+			}
+			seen[segment.FeatureID] = true
+			if _, ok := buckets[segment.FeatureID]; !ok {
+				order = append(order, segment.FeatureID)
+			}
+			buckets[segment.FeatureID] = append(buckets[segment.FeatureID], app)
+		}
+	}
+
+	threshold := s.properties.Occupy.ConflictOverlapMinutes
+	groups := make([]core.ConflictGroup, 0)
+	for _, featureID := range order {
+		list := buckets[featureID]
+		if len(list) < 2 {
+			continue
+		}
+		involved := make(map[int64]bool, len(list))
+		severe := false
+		maxOverlap := 0
+		for i := 0; i < len(list); i++ {
+			for j := i + 1; j < len(list); j++ {
+				a, b := list[i], list[j]
+				overlap := core.OverlapMinutes(a.StartTime, a.EndTime, b.StartTime, b.EndTime)
+				if overlap < threshold {
+					continue
+				}
+				involved[a.ID] = true
+				involved[b.ID] = true
+				if overlap > maxOverlap {
+					maxOverlap = overlap
+				}
+				typeA, okA := a.TypeOn(featureID)
+				typeB, okB := b.TypeOn(featureID)
+				if okA && okB && typeA == core.OccupyFull && typeB == core.OccupyFull {
+					severe = true
+				}
+			}
+		}
+		if len(involved) == 0 {
+			continue
+		}
+		apps := make([]*core.Application, 0, len(involved))
+		for _, app := range list {
+			if involved[app.ID] {
+				apps = append(apps, app)
+			}
+		}
+		sortBySubmitted(apps)
+		severity := core.SeverityGeneral
+		if severe {
+			severity = core.SeveritySevere
+		}
+		groups = append(groups, core.ConflictGroup{
+			Date:         date,
+			FeatureID:    featureID,
+			Severity:     severity,
+			Applications: apps,
+			MaxOverlap:   maxOverlap,
+		})
+	}
+
+	// 严重分组优先，同级别按路段 id
+	sort.SliceStable(groups, func(i, j int) bool {
+		severeI := groups[i].Severity == core.SeveritySevere
+		severeJ := groups[j].Severity == core.SeveritySevere
+		if severeI != severeJ {
+			return severeI
+		}
+		return groups[i].FeatureID < groups[j].FeatureID
+	})
+	return groups
+}
+
+// HasConflictOn 指定道路上这批申请之间是否存在冲突（总图着色用）。
+func (s *ConflictService) HasConflictOn(featureID string, apps []*core.Application) bool {
+	threshold := s.properties.Occupy.ConflictOverlapMinutes
+	for i := 0; i < len(apps); i++ {
+		for j := i + 1; j < len(apps); j++ {
+			overlap := core.OverlapMinutes(apps[i].StartTime, apps[i].EndTime,
+				apps[j].StartTime, apps[j].EndTime)
+			if overlap < threshold {
+				continue
+			}
+			_, okA := apps[i].TypeOn(featureID)
+			_, okB := apps[j].TypeOn(featureID)
+			if okA && okB {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Pool 某一天参与冲突判定的申请池。
+func (s *ConflictService) Pool(ctx context.Context, date core.Date) ([]*core.Application, error) {
+	var apps []*core.Application
+	err := s.store.Read(ctx, func(ex data.Ex) error {
+		loaded, err := data.FindApplicationsByDateAndStatuses(ctx, ex, date, OpenStatuses())
+		if err != nil {
+			return err
+		}
+		apps = loaded
+		return nil
+	})
+	return apps, err
+}
+
+// sortBySubmitted 提交时间升序（空值排最后），再按创建时间升序（空值排最后）。
+func sortBySubmitted(apps []*core.Application) {
+	sort.SliceStable(apps, func(i, j int) bool {
+		a, b := apps[i], apps[j]
+		switch {
+		case a.SubmittedAt != nil && b.SubmittedAt != nil:
+			if !a.SubmittedAt.Time.Equal(b.SubmittedAt.Time) {
+				return a.SubmittedAt.Time.Before(b.SubmittedAt.Time)
+			}
+		case a.SubmittedAt != nil:
+			return true
+		case b.SubmittedAt != nil:
+			return false
+		}
+		return a.CreatedAt.Time.Before(b.CreatedAt.Time)
+	})
+}

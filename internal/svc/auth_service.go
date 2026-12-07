@@ -1,0 +1,171 @@
+package svc
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"roadoccupy.local/server/internal/core"
+	"roadoccupy.local/server/internal/data"
+)
+
+// AuthService 登录、刷新令牌轮换、登出。
+type AuthService struct {
+	store  *data.Store
+	tokens *JwtProvider
+}
+
+func NewAuthService(store *data.Store, tokens *JwtProvider) *AuthService {
+	return &AuthService{store: store, tokens: tokens}
+}
+
+// Login 账号密码登录，返回访问令牌与刷新令牌。
+func (s *AuthService) Login(ctx context.Context, req *LoginRequest) (*core.LoginVO, error) {
+	account := strings.TrimSpace(req.Account)
+	// 角色字段在 Java 侧是枚举，非法取值会直接反序列化失败（400）
+	if role := strings.TrimSpace(req.Role); role != "" && role != string(core.RoleLabor) && role != string(core.RoleManager) {
+		return nil, core.Invalid("请求参数格式不正确")
+	}
+
+	var vo *core.LoginVO
+	err := s.store.Write(ctx, func(ex data.Ex) error {
+		user, err := data.FindUserByAccount(ctx, ex, account)
+		if err != nil {
+			return err
+		}
+		if user == nil {
+			return core.NewError(core.CodeBadCredentials)
+		}
+		if !user.Enabled {
+			return core.Forbidden("账号已停用，请联系场保部")
+		}
+		if !VerifyPassword(user.PasswordHash, req.Password) {
+			return core.NewError(core.CodeBadCredentials)
+		}
+		if role := strings.TrimSpace(req.Role); role != "" && role != string(user.Role) {
+			return core.Forbidden("账号与所选角色不匹配，请重新选择身份")
+		}
+		issued, err := s.issueTokens(ctx, ex, user)
+		if err != nil {
+			return err
+		}
+		vo = issued
+		return nil
+	})
+	return vo, err
+}
+
+// Refresh 用刷新令牌换取新的访问令牌（刷新令牌同时轮换）。
+func (s *AuthService) Refresh(ctx context.Context, rawToken string) (*core.LoginVO, error) {
+	hash := HashToken(rawToken)
+	var vo *core.LoginVO
+	err := s.store.Write(ctx, func(ex data.Ex) error {
+		userID, revoked, expiresAt, found, err := data.RefreshTokenValidity(ctx, ex, hash)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return core.NewErrorMsg(core.CodeUnauthorized, "刷新令牌无效，请重新登录")
+		}
+		if revoked || (expiresAt.Valid && expiresAt.Time.Before(time.Now())) {
+			return core.NewErrorMsg(core.CodeUnauthorized, "刷新令牌已失效，请重新登录")
+		}
+		user, err := data.FindUserByID(ctx, ex, userID)
+		if err != nil {
+			return err
+		}
+		if user == nil || !user.Enabled {
+			return core.NewErrorMsg(core.CodeUnauthorized, "账号不存在或已停用")
+		}
+		// 轮换：旧令牌立即失效，防止重放
+		if err := data.RevokeRefreshTokenByHash(ctx, ex, hash); err != nil {
+			return err
+		}
+		issued, err := s.issueTokens(ctx, ex, user)
+		if err != nil {
+			return err
+		}
+		vo = issued
+		return nil
+	})
+	return vo, err
+}
+
+// Logout 登出，吊销当前账号所有刷新令牌（无有效令牌时幂等返回成功）。
+func (s *AuthService) Logout(ctx context.Context, principal *core.Principal) error {
+	if principal == nil {
+		return nil
+	}
+	return s.store.Write(ctx, func(ex data.Ex) error {
+		return data.RevokeRefreshTokensOfUser(ctx, ex, principal.ID)
+	})
+}
+
+// Me 当前登录用户信息。
+func (s *AuthService) Me(ctx context.Context, principal *core.Principal) (*core.UserVO, error) {
+	var vo *core.UserVO
+	err := s.store.Read(ctx, func(ex data.Ex) error {
+		user, err := data.FindUserByID(ctx, ex, principal.ID)
+		if err != nil {
+			return err
+		}
+		if user == nil {
+			return core.NewErrorMsg(core.CodeUnauthorized, "账号不存在")
+		}
+		value := ToUserVO(user)
+		vo = &value
+		return nil
+	})
+	return vo, err
+}
+
+func (s *AuthService) issueTokens(ctx context.Context, ex data.Ex, user *core.User) (*core.LoginVO, error) {
+	principal := PrincipalOf(user)
+	accessToken, err := s.tokens.CreateAccessToken(principal)
+	if err != nil {
+		return nil, err
+	}
+	refreshToken, err := s.tokens.NewRefreshToken()
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	if err := data.InsertRefreshToken(ctx, ex, user.ID, HashToken(refreshToken),
+		s.tokens.RefreshTokenExpiry(), now); err != nil {
+		return nil, err
+	}
+	return &core.LoginVO{
+		TokenType:    "Bearer",
+		AccessToken:  accessToken,
+		RefreshToken: refreshToken,
+		ExpiresIn:    s.tokens.AccessTokenSeconds(),
+		User:         ToUserVO(user),
+	}, nil
+}
+
+// PrincipalOf 用户实体 -> 登录上下文。
+func PrincipalOf(user *core.User) *core.Principal {
+	return &core.Principal{
+		ID:      user.ID,
+		Account: user.Account,
+		Name:    user.Name,
+		Unit:    user.Unit,
+		Phone:   user.Phone,
+		Title:   user.Title,
+		Role:    user.Role,
+	}
+}
+
+// ToUserVO 用户实体 -> 出参。
+func ToUserVO(user *core.User) core.UserVO {
+	return core.UserVO{
+		ID:        user.ID,
+		Account:   user.Account,
+		Name:      user.Name,
+		Unit:      user.Unit,
+		Phone:     user.Phone,
+		Title:     user.Title,
+		Role:      string(user.Role),
+		RoleLabel: user.Role.Label(),
+	}
+}

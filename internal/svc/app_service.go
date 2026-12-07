@@ -1,0 +1,1280 @@
+package svc
+
+import (
+	"context"
+	"encoding/json"
+	"sort"
+	"strings"
+	"time"
+
+	"roadoccupy.local/server/internal/config"
+	"roadoccupy.local/server/internal/core"
+	"roadoccupy.local/server/internal/data"
+)
+
+// ApplicationService 占道申请全生命周期：创建、草稿、提交、撤回、审批、修改、取消、到期。
+type ApplicationService struct {
+	store      *data.Store
+	roads      *RoadCatalog
+	sequence   *SequenceService
+	conflict   *ConflictService
+	mapper     *ApplicationMapper
+	properties *config.Config
+}
+
+func NewApplicationService(store *data.Store, roads *RoadCatalog, sequence *SequenceService,
+	conflict *ConflictService, mapper *ApplicationMapper, cfg *config.Config) *ApplicationService {
+	return &ApplicationService{
+		store:      store,
+		roads:      roads,
+		sequence:   sequence,
+		conflict:   conflict,
+		mapper:     mapper,
+		properties: cfg,
+	}
+}
+
+/* ---------------------------------- 查询 ---------------------------------- */
+
+// List 申请列表：劳务只看本人，管理员看全部。
+func (s *ApplicationService) List(ctx context.Context, user *core.Principal, statuses []core.AppStatus,
+	keyword, occupyType string, date *core.Date, dateScope string, page, size int,
+	sortName string) (core.PageResult[core.ApplicationSummaryVO], error) {
+	effectiveDate, err := s.resolveDate(date, dateScope)
+	if err != nil {
+		return core.PageResult[core.ApplicationSummaryVO]{}, err
+	}
+	roadIDs, err := s.roads.IDsByName(ctx, keyword)
+	if err != nil {
+		return core.PageResult[core.ApplicationSummaryVO]{}, err
+	}
+
+	filter := data.AppFilter{
+		Statuses:       statuses,
+		ApplyDate:      effectiveDate,
+		OccupyType:     occupyType,
+		Keyword:        keyword,
+		KeywordRoadIDs: roadIDs,
+		Sort:           sortName,
+		Page:           page,
+		Size:           size,
+	}
+	if !user.IsManager() {
+		owner := user.ID
+		filter.OwnerID = &owner
+	}
+
+	var apps []*core.Application
+	var total int64
+	if err := s.store.Read(ctx, func(ex data.Ex) error {
+		loaded, count, err := data.ListApplications(ctx, ex, filter)
+		if err != nil {
+			return err
+		}
+		apps, total = loaded, count
+		return nil
+	}); err != nil {
+		return core.PageResult[core.ApplicationSummaryVO]{}, err
+	}
+
+	items, err := s.toSummaries(ctx, user, apps)
+	if err != nil {
+		return core.PageResult[core.ApplicationSummaryVO]{}, err
+	}
+
+	// 待审批列表：冲突单据优先，其次按开始时间
+	if user.IsManager() && len(statuses) == 1 && statuses[0] == core.StatusPending {
+		sort.SliceStable(items, func(i, j int) bool {
+			if items[i].Conflict != items[j].Conflict {
+				return items[i].Conflict
+			}
+			return items[i].StartTime < items[j].StartTime
+		})
+	}
+
+	effectivePage := page
+	if effectivePage < 0 {
+		effectivePage = 0
+	}
+	effectiveSize := size
+	if effectiveSize < 1 {
+		effectiveSize = 1
+	}
+	if effectiveSize > 100 {
+		effectiveSize = 100
+	}
+	return core.NewPage(items, effectivePage, effectiveSize, total), nil
+}
+
+// Detail 申请详情。
+func (s *ApplicationService) Detail(ctx context.Context, id int64, user *core.Principal) (core.ApplicationDetailVO, error) {
+	var vo core.ApplicationDetailVO
+	err := s.store.Read(ctx, func(ex data.Ex) error {
+		app, _, err := s.loadApp(ctx, ex, id)
+		if err != nil {
+			return err
+		}
+		if !user.IsManager() && app.OwnerID != user.ID {
+			return core.Forbidden("无权查看他人的申请")
+		}
+		complaints, err := s.loadComplaints(ctx, ex, app.ID)
+		if err != nil {
+			return err
+		}
+		hits := make([]core.ConflictHitVO, 0)
+		if user.IsManager() && app.Status.IsOpen() {
+			hits, err = s.hitsOf(ctx, ex, app)
+			if err != nil {
+				return err
+			}
+		}
+		vo, err = s.mapper.ToDetail(ctx, app, complaints, hits, user)
+		return err
+	})
+	return vo, err
+}
+
+// Conflicts 本单的冲突命中列表。
+func (s *ApplicationService) Conflicts(ctx context.Context, id int64, user *core.Principal) ([]core.ConflictHitVO, error) {
+	hits := make([]core.ConflictHitVO, 0)
+	err := s.store.Read(ctx, func(ex data.Ex) error {
+		app, _, err := s.loadApp(ctx, ex, id)
+		if err != nil {
+			return err
+		}
+		if !user.IsManager() && app.OwnerID != user.ID {
+			return core.Forbidden("无权查看他人的申请")
+		}
+		if !app.Status.IsOpen() {
+			return nil
+		}
+		hits, err = s.conflict.Hits(ctx, app)
+		return err
+	})
+	return hits, err
+}
+
+// WorkbenchSummary 工作台指标：待审批、冲突申请、今日/明日已通过。
+func (s *ApplicationService) WorkbenchSummary(ctx context.Context, user *core.Principal) (core.WorkbenchSummaryVO, error) {
+	var vo core.WorkbenchSummaryVO
+	err := s.store.Read(ctx, func(ex data.Ex) error {
+		pending, err := data.CountApplicationsByStatus(ctx, ex, core.StatusPending)
+		if err != nil {
+			return err
+		}
+		today := core.DateOf(time.Now())
+		approvedToday, err := data.CountApplicationsByDateAndStatus(ctx, ex, today, core.StatusApproved)
+		if err != nil {
+			return err
+		}
+		tomorrow := core.DateOf(time.Now().AddDate(0, 0, 1))
+		approvedTomorrow, err := data.CountApplicationsByDateAndStatus(ctx, ex, tomorrow, core.StatusApproved)
+		if err != nil {
+			return err
+		}
+
+		filter := data.AppFilter{Statuses: []core.AppStatus{core.StatusPending}}
+		if !user.IsManager() {
+			owner := user.ID
+			filter.OwnerID = &owner
+		}
+		pendingApps, err := data.FindAllApplications(ctx, ex, filter)
+		if err != nil {
+			return err
+		}
+		pools, err := s.loadPools(ctx, ex, pendingApps)
+		if err != nil {
+			return err
+		}
+		conflicts := int64(0)
+		for _, app := range pendingApps {
+			hit, err := s.conflict.IsConflicting(ctx, app, pools[app.ApplyDate])
+			if err != nil {
+				return err
+			}
+			if hit {
+				conflicts++
+			}
+		}
+		vo = core.WorkbenchSummaryVO{
+			PendingCount:     pending,
+			ConflictCount:    conflicts,
+			ApprovedToday:    approvedToday,
+			ApprovedTomorrow: approvedTomorrow,
+		}
+		return nil
+	})
+	return vo, err
+}
+
+/* -------------------------------- 创建 / 修改 -------------------------------- */
+
+// Create 新建申请（submit=true 直接提交，否则保存草稿）。
+func (s *ApplicationService) Create(ctx context.Context, req *ApplicationSaveRequest, user *core.Principal) (core.ApplicationDetailVO, error) {
+	if err := s.validate(ctx, req, user); err != nil {
+		return core.ApplicationDetailVO{}, err
+	}
+	var vo core.ApplicationDetailVO
+	err := s.store.Write(ctx, func(ex data.Ex) error {
+		now := time.Now()
+		applyDate, err := core.ParseDate(req.ApplyDate)
+		if err != nil {
+			return core.Invalid("申请日期格式不正确，应为 yyyy-MM-dd")
+		}
+		code, err := s.sequence.NextCode(ctx, ex, applyDate)
+		if err != nil {
+			return err
+		}
+		app := &core.Application{
+			Code:    code,
+			OwnerID: user.ID,
+			Source:  core.SourceLabor,
+			Status:  core.StatusDraft,
+			Segments: make([]core.ApplicationSegment, 0),
+			Vehicles: make([]core.ApplicationVehicle, 0),
+			Safety:   make([]core.ApplicationSafety, 0),
+			History:  make([]core.ApplicationHistory, 0),
+		}
+		if req.Submit {
+			app.Status = core.StatusPending
+		}
+		app.CreatedAt = core.Timestamp{Time: now}
+		app.UpdatedAt = core.Timestamp{Time: now}
+		if err := s.applyFields(ctx, app, req, now); err != nil {
+			return err
+		}
+		if req.Submit {
+			app.SubmittedAt = core.Stamp(now)
+		}
+		action := "保存草稿"
+		if req.Submit {
+			action = "提交申请"
+		}
+		app.History = append(app.History, historyEntry(action, user, nil, now))
+
+		id, err := data.InsertApplication(ctx, ex, app)
+		if err != nil {
+			return err
+		}
+		app.ID = id
+		if err := s.saveChildren(ctx, ex, app, 0, true); err != nil {
+			return err
+		}
+
+		hits, err := s.hitsIfOpen(ctx, ex, app)
+		if err != nil {
+			return err
+		}
+		vo, err = s.mapper.ToDetail(ctx, app, nil, hits, user)
+		return err
+	})
+	return vo, err
+}
+
+// Update 修改草稿 / 已驳回单据（可同时提交）。
+func (s *ApplicationService) Update(ctx context.Context, id int64, req *ApplicationSaveRequest,
+	user *core.Principal) (core.ApplicationDetailVO, error) {
+	var vo core.ApplicationDetailVO
+	err := s.store.Write(ctx, func(ex data.Ex) error {
+		app, historyBase, err := s.loadApp(ctx, ex, id)
+		if err != nil {
+			return err
+		}
+		if app.OwnerID != user.ID {
+			return core.Forbidden("只能操作本人的申请")
+		}
+		if app.Status != core.StatusDraft && app.Status != core.StatusRejected {
+			return core.State("只有草稿或已驳回的申请可以修改")
+		}
+		if err := s.validate(ctx, req, user); err != nil {
+			return err
+		}
+		now := time.Now()
+		before := app.Status
+		changes, err := s.diff(ctx, app, req)
+		if err != nil {
+			return err
+		}
+		if err := s.applyFields(ctx, app, req, now); err != nil {
+			return err
+		}
+		if req.Submit {
+			app.Status = core.StatusPending
+			app.SubmittedAt = core.Stamp(now)
+			clearApproval(app)
+			action := "提交申请"
+			if before == core.StatusRejected {
+				action = "修改后重提"
+			}
+			app.History = append(app.History, historyEntry(action, user, changes, now))
+		} else {
+			app.Status = core.StatusDraft
+			app.History = append(app.History, historyEntry("保存草稿", user, nil, now))
+		}
+		if err := s.saveApp(ctx, ex, app, historyBase, true); err != nil {
+			return err
+		}
+
+		complaints, err := s.loadComplaints(ctx, ex, app.ID)
+		if err != nil {
+			return err
+		}
+		hits, err := s.hitsIfOpen(ctx, ex, app)
+		if err != nil {
+			return err
+		}
+		vo, err = s.mapper.ToDetail(ctx, app, complaints, hits, user)
+		return err
+	})
+	return vo, err
+}
+
+// Submit 提交草稿或修改后重提。
+func (s *ApplicationService) Submit(ctx context.Context, id int64, user *core.Principal) (core.ApplicationDetailVO, error) {
+	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
+		if app.Status != core.StatusDraft && app.Status != core.StatusRejected {
+			return core.State("当前状态不能提交")
+		}
+		if err := s.validateEntityForSubmit(ctx, app); err != nil {
+			return err
+		}
+		resubmit := app.Status == core.StatusRejected
+		app.Status = core.StatusPending
+		app.SubmittedAt = core.Stamp(now)
+		app.UpdatedAt = core.Timestamp{Time: now}
+		clearApproval(app)
+		action := "提交申请"
+		if resubmit {
+			action = "修改后重提"
+		}
+		app.History = append(app.History, historyEntry(action, user, nil, now))
+		return nil
+	}, true, conflictsAlways)
+}
+
+// Withdraw 撤回申请（待审批 -> 草稿）。
+func (s *ApplicationService) Withdraw(ctx context.Context, id int64, user *core.Principal) (core.ApplicationDetailVO, error) {
+	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
+		if app.Status != core.StatusPending {
+			return core.State("只有待审批的申请可以撤回")
+		}
+		app.Status = core.StatusDraft
+		app.UpdatedAt = core.Timestamp{Time: now}
+		clearApproval(app)
+		app.History = append(app.History, historyEntry("撤回申请", user, nil, now))
+		return nil
+	}, false, conflictsNone)
+}
+
+/* ---------------------------------- 审批 ---------------------------------- */
+
+// Approve 审批通过。
+func (s *ApplicationService) Approve(ctx context.Context, id int64, opinion string,
+	user *core.Principal) (core.ApplicationDetailVO, error) {
+	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
+		if err := requirePending(app); err != nil {
+			return err
+		}
+		app.Status = core.StatusApproved
+		app.UpdatedAt = core.Timestamp{Time: now}
+		text := "同意"
+		if isBlank(opinion) == false {
+			text = strings.TrimSpace(opinion)
+		}
+		fillApproval(app, user, now, core.ActionApprove, text, nil)
+		app.History = append(app.History, historyEntry("审批通过", user, nil, now))
+		return nil
+	}, false, conflictsNone)
+}
+
+// Reject 驳回（必须填写意见）。
+func (s *ApplicationService) Reject(ctx context.Context, id int64, opinion string,
+	user *core.Principal) (core.ApplicationDetailVO, error) {
+	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
+		if err := requirePending(app); err != nil {
+			return err
+		}
+		if isBlank(opinion) {
+			return core.Invalid("驳回必须填写意见")
+		}
+		app.Status = core.StatusRejected
+		app.UpdatedAt = core.Timestamp{Time: now}
+		fillApproval(app, user, now, core.ActionReject, strings.TrimSpace(opinion), nil)
+		app.History = append(app.History, historyEntry("驳回", user, nil, now))
+		return nil
+	}, false, conflictsNone)
+}
+
+// ApproveWithEdit 修改后通过（必须填写调整说明，分包端可见）。
+func (s *ApplicationService) ApproveWithEdit(ctx context.Context, id int64, req *ManagerEditApproveRequest,
+	user *core.Principal) (core.ApplicationDetailVO, error) {
+	opinion := strings.TrimSpace(req.AdjustNote)
+	if opinion == "" {
+		return core.ApplicationDetailVO{}, core.Invalid("修改后通过必须填写调整说明")
+	}
+	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
+		if err := requirePending(app); err != nil {
+			return err
+		}
+		if err := s.validate(ctx, &req.ApplicationSaveRequest, user); err != nil {
+			return err
+		}
+		changes, err := s.diff(ctx, app, &req.ApplicationSaveRequest)
+		if err != nil {
+			return err
+		}
+		if err := s.applyFields(ctx, app, &req.ApplicationSaveRequest, now); err != nil {
+			return err
+		}
+		app.Status = core.StatusApproved
+		app.UpdatedAt = core.Timestamp{Time: now}
+		fillApproval(app, user, now, core.ActionApproveAfterEdit, opinion, strPointer(opinion))
+		app.History = append(app.History, historyEntry("修改后通过", user, changes, now))
+		return nil
+	}, true, conflictsNone)
+}
+
+// ManagerEdit 编辑本单（保存修改，不改变审批状态）。
+func (s *ApplicationService) ManagerEdit(ctx context.Context, id int64, req *ApplicationSaveRequest,
+	user *core.Principal) (core.ApplicationDetailVO, error) {
+	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
+		if app.Status != core.StatusPending && app.Status != core.StatusApproved {
+			return core.State("只有待审批或已通过的申请可以编辑")
+		}
+		if err := s.validate(ctx, req, user); err != nil {
+			return err
+		}
+		changes, err := s.diff(ctx, app, req)
+		if err != nil {
+			return err
+		}
+		if err := s.applyFields(ctx, app, req, now); err != nil {
+			return err
+		}
+		app.History = append(app.History, historyEntry("修改单据", user, changes, now))
+		return nil
+	}, true, conflictsIfOpen)
+}
+
+// Cancel 取消占道（待审批或已通过 -> 已驳回，动作记 CANCEL）。
+func (s *ApplicationService) Cancel(ctx context.Context, id int64, user *core.Principal) (core.ApplicationDetailVO, error) {
+	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
+		if !app.Status.IsOpen() {
+			return core.State("只有待审批或已通过的占道可以取消")
+		}
+		app.Status = core.StatusRejected
+		app.UpdatedAt = core.Timestamp{Time: now}
+		fillApproval(app, user, now, core.ActionCancel, "管理员取消占道", nil)
+		app.History = append(app.History, historyEntry("取消占道", user, nil, now))
+		return nil
+	}, false, conflictsNone)
+}
+
+// CreateByManager 管理员在地图上现场补录：直接生成已通过单据。
+func (s *ApplicationService) CreateByManager(ctx context.Context, req *ApplicationSaveRequest,
+	user *core.Principal) (core.ApplicationDetailVO, error) {
+	if err := s.validate(ctx, req, user); err != nil {
+		return core.ApplicationDetailVO{}, err
+	}
+	var vo core.ApplicationDetailVO
+	err := s.store.Write(ctx, func(ex data.Ex) error {
+		now := time.Now()
+		applyDate, err := core.ParseDate(req.ApplyDate)
+		if err != nil {
+			return core.Invalid("申请日期格式不正确，应为 yyyy-MM-dd")
+		}
+		code, err := s.sequence.NextCode(ctx, ex, applyDate)
+		if err != nil {
+			return err
+		}
+		app := &core.Application{
+			Code:    code,
+			OwnerID: user.ID,
+			Source:  core.SourceManager,
+			Status:  core.StatusApproved,
+			Segments: make([]core.ApplicationSegment, 0),
+			Vehicles: make([]core.ApplicationVehicle, 0),
+			Safety:   make([]core.ApplicationSafety, 0),
+			History:  make([]core.ApplicationHistory, 0),
+		}
+		app.SubmittedAt = core.Stamp(now)
+		app.CreatedAt = core.Timestamp{Time: now}
+		app.UpdatedAt = core.Timestamp{Time: now}
+		if err := s.applyFields(ctx, app, req, now); err != nil {
+			return err
+		}
+		fillApproval(app, user, now, core.ActionApprove, "管理员现场补录", nil)
+		app.History = append(app.History, historyEntry("管理员补录", user, nil, now))
+		id, err := data.InsertApplication(ctx, ex, app)
+		if err != nil {
+			return err
+		}
+		app.ID = id
+		if err := s.saveChildren(ctx, ex, app, 0, true); err != nil {
+			return err
+		}
+		hits, err := s.hitsOf(ctx, ex, app)
+		if err != nil {
+			return err
+		}
+		vo, err = s.mapper.ToDetail(ctx, app, nil, hits, user)
+		return err
+	})
+	return vo, err
+}
+
+/* --------------------------------- 协调会 --------------------------------- */
+
+// ResolveKeepFirst 通过原单并驳回其余冲突单（按提交时间保留最早一张）。
+func (s *ApplicationService) ResolveKeepFirst(ctx context.Context, req *ResolveConflictRequest,
+	user *core.Principal) (int, error) {
+	ids := make([]int64, 0, len(req.ApplicationIDs))
+	for _, id := range req.ApplicationIDs {
+		ids = append(ids, int64(id))
+	}
+	resolved := 0
+	err := s.store.Write(ctx, func(ex data.Ex) error {
+		loaded, err := data.FindApplicationsByIDs(ctx, ex, ids)
+		if err != nil {
+			return err
+		}
+		apps := make([]*core.Application, 0, len(loaded))
+		for _, app := range loaded {
+			if app.Status.IsOpen() {
+				apps = append(apps, app)
+			}
+		}
+		if len(apps) == 0 {
+			return core.NotFound("没有可处理的申请")
+		}
+		sortBySubmitted(apps)
+		now := time.Now()
+		for index, app := range apps {
+			base := len(app.History)
+			if index == 0 {
+				if app.Status == core.StatusPending {
+					app.Status = core.StatusApproved
+					fillApproval(app, user, now, core.ActionApprove, "协调会保留原单", nil)
+					app.History = append(app.History, historyEntry("协调会通过原单", user, nil, now))
+				}
+			} else if app.Status.IsOpen() {
+				app.Status = core.StatusRejected
+				fillApproval(app, user, now, core.ActionReject, "协调会决定：路段已被占用", nil)
+				app.History = append(app.History, historyEntry("协调会驳回", user, nil, now))
+			}
+			app.UpdatedAt = core.Timestamp{Time: now}
+			if err := s.saveApp(ctx, ex, app, base, false); err != nil {
+				return err
+			}
+		}
+		resolved = len(apps)
+		return nil
+	})
+	return resolved, err
+}
+
+/* -------------------------------- 定时任务 -------------------------------- */
+
+// ExpireFinished 已通过且占道时段结束的单据置为已完成（幂等）。
+func (s *ApplicationService) ExpireFinished(ctx context.Context) (int, error) {
+	expired := 0
+	err := s.store.Write(ctx, func(ex data.Ex) error {
+		today := core.DateOf(time.Now())
+		candidates, err := data.FindApplicationsByStatusAndDateLTE(ctx, ex, core.StatusApproved, today)
+		if err != nil {
+			return err
+		}
+		now := time.Now()
+		for _, app := range candidates {
+			end := core.EndDateTime(app.ApplyDate, app.EndTime)
+			if now.Before(end) {
+				continue
+			}
+			base := len(app.History)
+			app.Status = core.StatusExpired
+			app.UpdatedAt = core.Timestamp{Time: now}
+			app.History = append(app.History, core.ApplicationHistory{
+				ApplicationID: app.ID,
+				Action:        "占道结束，已完成",
+				OperatorName:  "系统",
+				OccurredAt:    now,
+			})
+			if err := s.saveApp(ctx, ex, app, base, false); err != nil {
+				return err
+			}
+			expired++
+		}
+		return nil
+	})
+	return expired, err
+}
+
+// RoadTextOf 供投诉服务复用的路段文本（含占道类型）。
+func (s *ApplicationService) RoadTextOf(ctx context.Context, app *core.Application) (string, error) {
+	segments, err := s.mapper.Segments(ctx, app)
+	if err != nil {
+		return "", err
+	}
+	if len(segments) == 0 {
+		return "未选路段", nil
+	}
+	parts := make([]string, 0, len(segments))
+	for _, segment := range segments {
+		parts = append(parts, segment.ChainageText+"（"+segment.OccupyText+"）")
+	}
+	return join(parts, "；"), nil
+}
+
+// RequireByID 取申请，不存在时抛「申请单不存在」。
+func (s *ApplicationService) RequireByID(ctx context.Context, id int64) (*core.Application, error) {
+	var app *core.Application
+	err := s.store.Read(ctx, func(ex data.Ex) error {
+		loaded, _, err := s.loadApp(ctx, ex, id)
+		if err != nil {
+			return err
+		}
+		app = loaded
+		return nil
+	})
+	return app, err
+}
+
+/* -------------------------------- 内部方法 -------------------------------- */
+
+// conflictMode 决定变更后的响应里是否带冲突命中（与 Java 各方法传入的列表保持一致）。
+type conflictMode int
+
+const (
+	// conflictsNone 不返回冲突（撤回 / 审批 / 驳回 / 修改后通过 / 取消）。
+	conflictsNone conflictMode = iota
+	// conflictsIfOpen 仅在单据仍处于待审批 / 已通过时返回冲突。
+	conflictsIfOpen
+	// conflictsAlways 无条件返回冲突（提交后必然处于待审批）。
+	conflictsAlways
+)
+
+// simpleTransition 统一的「加载 → 校验 → 改状态 → 落库 → 拼装详情」流程。
+func (s *ApplicationService) simpleTransition(ctx context.Context, id int64, user *core.Principal,
+	mutate func(app *core.Application, now time.Time) error, rebuild bool,
+	mode conflictMode) (core.ApplicationDetailVO, error) {
+	var vo core.ApplicationDetailVO
+	err := s.store.Write(ctx, func(ex data.Ex) error {
+		app, historyBase, err := s.loadApp(ctx, ex, id)
+		if err != nil {
+			return err
+		}
+		if err := mutate(app, time.Now()); err != nil {
+			return err
+		}
+		if err := s.saveApp(ctx, ex, app, historyBase, rebuild); err != nil {
+			return err
+		}
+		complaints, err := s.loadComplaints(ctx, ex, app.ID)
+		if err != nil {
+			return err
+		}
+		hits := make([]core.ConflictHitVO, 0)
+		switch mode {
+		case conflictsAlways:
+			hits, err = s.hitsOf(ctx, ex, app)
+		case conflictsIfOpen:
+			hits, err = s.hitsIfOpen(ctx, ex, app)
+		}
+		if err != nil {
+			return err
+		}
+		vo, err = s.mapper.ToDetail(ctx, app, complaints, hits, user)
+		return err
+	})
+	return vo, err
+}
+
+// hitsIfOpen 复刻 Java `app.getStatus().isOpen() ? conflictService.hits(app) : emptyList()`。
+func (s *ApplicationService) hitsIfOpen(ctx context.Context, ex data.Ex,
+	app *core.Application) ([]core.ConflictHitVO, error) {
+	if !app.Status.IsOpen() {
+		return make([]core.ConflictHitVO, 0), nil
+	}
+	return s.hitsOf(ctx, ex, app)
+}
+
+// loadApp 读申请并返回「已持久化的历史条数」，便于只追加新记录。
+func (s *ApplicationService) loadApp(ctx context.Context, ex data.Ex, id int64) (*core.Application, int, error) {
+	app, err := data.FindApplicationByID(ctx, ex, id)
+	if err != nil {
+		return nil, 0, err
+	}
+	if app == nil {
+		return nil, 0, core.NotFound("申请单不存在")
+	}
+	return app, len(app.History), nil
+}
+
+// saveApp 落库申请本体；rebuild=true 时重建路段/车辆/安全措施明细。
+func (s *ApplicationService) saveApp(ctx context.Context, ex data.Ex, app *core.Application,
+	historyBase int, rebuild bool) error {
+	if err := data.UpdateApplication(ctx, ex, app); err != nil {
+		return err
+	}
+	if rebuild {
+		if err := s.replaceChildren(ctx, ex, app); err != nil {
+			return err
+		}
+	}
+	return s.appendHistory(ctx, ex, app, historyBase)
+}
+
+func (s *ApplicationService) saveChildren(ctx context.Context, ex data.Ex, app *core.Application,
+	historyBase int, rebuild bool) error {
+	if rebuild {
+		if err := s.replaceChildren(ctx, ex, app); err != nil {
+			return err
+		}
+	}
+	return s.appendHistory(ctx, ex, app, historyBase)
+}
+
+func (s *ApplicationService) replaceChildren(ctx context.Context, ex data.Ex, app *core.Application) error {
+	if err := data.ReplaceSegments(ctx, ex, app.ID, app.Segments); err != nil {
+		return err
+	}
+	if err := data.ReplaceVehicles(ctx, ex, app.ID, app.Vehicles); err != nil {
+		return err
+	}
+	return data.ReplaceSafety(ctx, ex, app.ID, app.Safety)
+}
+
+func (s *ApplicationService) appendHistory(ctx context.Context, ex data.Ex, app *core.Application,
+	historyBase int) error {
+	if historyBase < 0 {
+		historyBase = 0
+	}
+	if historyBase >= len(app.History) {
+		return nil
+	}
+	entries := make([]core.ApplicationHistory, 0, len(app.History)-historyBase)
+	for _, entry := range app.History[historyBase:] {
+		if entry.ApplicationID == 0 {
+			entry.ApplicationID = app.ID
+		}
+		entries = append(entries, entry)
+	}
+	return data.InsertHistory(ctx, ex, app.ID, entries)
+}
+
+func (s *ApplicationService) hitsOf(ctx context.Context, ex data.Ex, app *core.Application) ([]core.ConflictHitVO, error) {
+	if !app.Status.IsOpen() {
+		return []core.ConflictHitVO{}, nil
+	}
+	pool, err := data.FindApplicationsByDateAndStatuses(ctx, ex, app.ApplyDate, OpenStatuses())
+	if err != nil {
+		return nil, err
+	}
+	return s.conflict.HitsIn(ctx, app, pool)
+}
+
+func (s *ApplicationService) loadComplaints(ctx context.Context, ex data.Ex, appID int64) ([]core.ComplaintVO, error) {
+	complaints, err := data.FindComplaintsByApplicationID(ctx, ex, appID)
+	if err != nil {
+		return nil, err
+	}
+	list := make([]core.ComplaintVO, 0, len(complaints))
+	for _, complaint := range complaints {
+		list = append(list, ToComplaintVO(complaint))
+	}
+	return list, nil
+}
+
+func (s *ApplicationService) loadPools(ctx context.Context, ex data.Ex, apps []*core.Application) (map[core.Date][]*core.Application, error) {
+	pools := make(map[core.Date][]*core.Application)
+	for _, app := range apps {
+		date := app.ApplyDate
+		if date.IsZero() {
+			continue
+		}
+		if _, ok := pools[date]; ok {
+			continue
+		}
+		pool, err := data.FindApplicationsByDateAndStatuses(ctx, ex, date, OpenStatuses())
+		if err != nil {
+			return nil, err
+		}
+		pools[date] = pool
+	}
+	return pools, nil
+}
+
+func (s *ApplicationService) toSummaries(ctx context.Context, user *core.Principal, apps []*core.Application) ([]core.ApplicationSummaryVO, error) {
+	items := make([]core.ApplicationSummaryVO, 0, len(apps))
+	if len(apps) == 0 {
+		return items, nil
+	}
+	var pools map[core.Date][]*core.Application
+	if user.IsManager() {
+		err := s.store.Read(ctx, func(ex data.Ex) error {
+			loaded, err := s.loadPools(ctx, ex, apps)
+			pools = loaded
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, app := range apps {
+		conflict := false
+		var severity *string
+		if user.IsManager() && app.Status.IsOpen() && pools != nil {
+			hits, err := s.conflict.HitsIn(ctx, app, pools[app.ApplyDate])
+			if err != nil {
+				return nil, err
+			}
+			if len(hits) > 0 {
+				conflict = true
+				value := hits[0].Severity
+				severity = &value
+			}
+		}
+		vo, err := s.mapper.ToSummary(ctx, app, conflict, severity)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, vo)
+	}
+	return items, nil
+}
+
+/* -------------------------------- 校验与写入 -------------------------------- */
+
+func (s *ApplicationService) validate(ctx context.Context, req *ApplicationSaveRequest, user *core.Principal) error {
+	if !core.IsValidPurpose(req.Purpose) {
+		return core.Invalid("用途不在可选范围内")
+	}
+	if _, err := parseOccupyType(req.DefaultOccupy); err != nil {
+		return err
+	}
+	if core.ToMinutes(req.EndTime) <= core.ToMinutes(req.StartTime) {
+		return core.Invalid("结束时间必须晚于开始时间")
+	}
+	applyDate, err := core.ParseDate(req.ApplyDate)
+	if err != nil {
+		return core.Invalid("申请日期格式不正确，应为 yyyy-MM-dd")
+	}
+	if string(applyDate) < string(core.DateOf(time.Now())) {
+		return core.Invalid("申请日期不能早于今天")
+	}
+	maxSegments := s.properties.Occupy.MaxSegments
+	if len(req.Segments) > maxSegments {
+		return core.Invalid("一条申请最多 " + itoa(maxSegments) + " 段")
+	}
+	for index := range req.Segments {
+		if err := s.validateSegment(ctx, &req.Segments[index]); err != nil {
+			return err
+		}
+	}
+	for _, vehicle := range req.Vehicles {
+		if !isBlank(vehicle.Type) && !core.IsValidVehicleType(strings.TrimSpace(vehicle.Type)) {
+			return core.Invalid("车辆类型不在可选范围内：" + vehicle.Type)
+		}
+	}
+	for _, measure := range req.Safety {
+		if !isBlank(measure) && !core.IsValidMeasure(strings.TrimSpace(measure)) {
+			return core.Invalid("安全措施不在可选范围内：" + measure)
+		}
+	}
+	hasSafety := false
+	for _, measure := range req.Safety {
+		if !isBlank(measure) {
+			hasSafety = true
+			break
+		}
+	}
+	if req.Submit && !hasSafety {
+		return core.Invalid("请选择安全措施")
+	}
+	if user.IsManager() {
+		return nil
+	}
+	// 劳务端规则：只能申请次日；提交时一次只能选一段
+	expected := core.DateOf(time.Now().AddDate(0, 0, s.properties.Occupy.ApplyDaysAhead))
+	if applyDate != expected {
+		return core.Invalid("劳务端仅可申请次日（" + string(expected) + "）的占道")
+	}
+	if req.Submit && len(req.Segments) > s.properties.Occupy.MaxSubmitSegments {
+		return core.Invalid("一次只能选择一段路")
+	}
+	return nil
+}
+
+func (s *ApplicationService) validateSegment(ctx context.Context, req *SegmentRequest) error {
+	road, err := s.roads.Get(ctx, req.FeatureID)
+	if err != nil {
+		return err
+	}
+	occupyType, err := parseOccupyType(req.OccupyType)
+	if err != nil {
+		return err
+	}
+	start, end := req.StartValue(), req.EndValue()
+	if end <= start {
+		return core.Invalid("占道结束里程必须大于起始里程")
+	}
+	minMeters := s.properties.Occupy.MinSegmentMeters
+	if end-start < minMeters {
+		return core.Invalid("占道范围至少 " + itoa(minMeters) + " 米")
+	}
+	length := int(road.LengthM)
+	if start < 0 || end > length {
+		return core.Invalid("占道范围超出 " + road.Name + " 的里程（0–" + itoa(length) + "m）")
+	}
+	if !road.AllowHalf && occupyType == core.OccupyHalf {
+		return core.Invalid(road.Name + " 不允许半占，只能全占")
+	}
+	return nil
+}
+
+func (s *ApplicationService) validateEntityForSubmit(ctx context.Context, app *core.Application) error {
+	if len(app.Segments) == 0 {
+		return core.Invalid("请至少选择一段道路")
+	}
+	if len(app.Safety) == 0 {
+		return core.Invalid("请选择安全措施")
+	}
+	if core.ToMinutes(app.EndTime) <= core.ToMinutes(app.StartTime) {
+		return core.Invalid("结束时间必须晚于开始时间")
+	}
+	if len(app.Segments) > s.properties.Occupy.MaxSubmitSegments {
+		return core.Invalid("一次只能选择一段路")
+	}
+	minMeters := s.properties.Occupy.MinSegmentMeters
+	for _, segment := range app.Segments {
+		road, err := s.roads.Get(ctx, segment.FeatureID)
+		if err != nil {
+			return err
+		}
+		if segment.EndM-segment.StartM < minMeters {
+			return core.Invalid("占道范围至少 " + itoa(minMeters) + " 米")
+		}
+		if !road.AllowHalf && segment.OccupyType == core.OccupyHalf {
+			return core.Invalid(road.Name + " 不允许半占，只能全占")
+		}
+	}
+	return nil
+}
+
+// applyFields 校验并写入表单字段（同时重建路段、车辆、安全措施明细）。
+func (s *ApplicationService) applyFields(ctx context.Context, app *core.Application, req *ApplicationSaveRequest,
+	now time.Time) error {
+	defaultOccupy, err := parseOccupyType(req.DefaultOccupy)
+	if err != nil {
+		return err
+	}
+	applyDate, err := core.ParseDate(req.ApplyDate)
+	if err != nil {
+		return core.Invalid("申请日期格式不正确，应为 yyyy-MM-dd")
+	}
+	unit := strings.TrimSpace(req.ApplicantUnit)
+	app.ApplicantUnit = unit
+	app.UnitShort = core.GuessShort(unit)
+	app.Contact = strings.TrimSpace(req.Contact)
+	app.Phone = strings.TrimSpace(req.Phone)
+	app.Reason = strings.TrimSpace(req.Reason)
+	app.Purpose = req.Purpose
+	app.ApplyDate = applyDate
+	app.StartTime = req.StartTime
+	app.EndTime = req.EndTime
+	app.DefaultOccupy = defaultOccupy
+	remark := ""
+	if req.Remark != nil {
+		remark = strings.TrimSpace(*req.Remark)
+	}
+	app.Remark = &remark
+	app.UpdatedAt = core.Timestamp{Time: now}
+
+	app.Segments = make([]core.ApplicationSegment, 0, len(req.Segments))
+	for index, segmentRequest := range req.Segments {
+		road, err := s.roads.Get(ctx, segmentRequest.FeatureID)
+		if err != nil {
+			return err
+		}
+		rangeMode := parseRangeMode(segmentRequest.RangeMode)
+		start, end := segmentRequest.StartValue(), segmentRequest.EndValue()
+		if rangeMode == core.RangeAll {
+			start = 0
+			end = int(road.LengthM)
+		}
+		occupyType, err := parseOccupyType(segmentRequest.OccupyType)
+		if err != nil {
+			return err
+		}
+		app.Segments = append(app.Segments, core.ApplicationSegment{
+			ApplicationID: app.ID,
+			FeatureID:     road.FeatureID,
+			RangeMode:     rangeMode,
+			StartM:        start,
+			EndM:          end,
+			OccupyType:    occupyType,
+			SortNo:        index,
+		})
+	}
+
+	app.Vehicles = make([]core.ApplicationVehicle, 0, len(req.Vehicles))
+	vehicleIndex := 0
+	for _, vehicleRequest := range req.Vehicles {
+		if isBlank(vehicleRequest.Type) {
+			continue
+		}
+		note := ""
+		var notePtr *string
+		if vehicleRequest.Note != nil {
+			note = strings.TrimSpace(*vehicleRequest.Note)
+			notePtr = &note
+		}
+		app.Vehicles = append(app.Vehicles, core.ApplicationVehicle{
+			ApplicationID: app.ID,
+			VehicleType:   strings.TrimSpace(vehicleRequest.Type),
+			Quantity:      vehicleRequest.CountValue(),
+			Note:          notePtr,
+			SortNo:        vehicleIndex,
+		})
+		vehicleIndex++
+	}
+
+	app.Safety = make([]core.ApplicationSafety, 0, len(req.Safety))
+	safetyIndex := 0
+	seen := make(map[string]bool, len(req.Safety))
+	for _, measure := range req.Safety {
+		if isBlank(measure) {
+			continue
+		}
+		trimmed := strings.TrimSpace(measure)
+		if seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		app.Safety = append(app.Safety, core.ApplicationSafety{
+			ApplicationID: app.ID,
+			Measure:       trimmed,
+			SortNo:        safetyIndex,
+		})
+		safetyIndex++
+	}
+	return nil
+}
+
+func (s *ApplicationService) diff(ctx context.Context, app *core.Application,
+	req *ApplicationSaveRequest) ([]core.HistoryChangeVO, error) {
+	changes := make([]core.HistoryChangeVO, 0, 8)
+	add := func(field, before, after string) {
+		if before != after {
+			changes = append(changes, core.HistoryChangeVO{Field: field, From: before, To: after})
+		}
+	}
+	requestOccupy, err := parseOccupyType(req.DefaultOccupy)
+	if err != nil {
+		return nil, err
+	}
+	add("申请单位", app.ApplicantUnit, strings.TrimSpace(req.ApplicantUnit))
+	add("占道类型", core.OccupyText(app.DefaultOccupy), core.OccupyText(requestOccupy))
+	add("联系人", app.Contact, strings.TrimSpace(req.Contact))
+	add("联系电话", app.Phone, strings.TrimSpace(req.Phone))
+	add("作业内容", app.Reason, strings.TrimSpace(req.Reason))
+	add("用途", app.Purpose, req.Purpose)
+	add("时段", app.StartTime+"–"+app.EndTime, req.StartTime+"–"+req.EndTime)
+
+	storedSegments, err := s.storedSegmentText(ctx, app.Segments)
+	if err != nil {
+		return nil, err
+	}
+	requestSegments, err := s.requestSegmentText(ctx, req.Segments)
+	if err != nil {
+		return nil, err
+	}
+	add("占道位置", storedSegments, requestSegments)
+	add("车辆设备", storedVehicleText(app.Vehicles), requestVehicleText(req.Vehicles))
+	add("安全措施", storedSafetyText(app.Safety), safetyTextOf(req.Safety))
+	add("备注", emptyAsNone(app.Remark), emptyAsNone(req.Remark))
+	return changes, nil
+}
+
+func (s *ApplicationService) storedSegmentText(ctx context.Context, segments []core.ApplicationSegment) (string, error) {
+	if len(segments) == 0 {
+		return "未选路段", nil
+	}
+	parts := make([]string, 0, len(segments))
+	for _, segment := range segments {
+		road, err := s.roads.Find(ctx, segment.FeatureID)
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, core.SegmentText(road, segment.StartM, segment.EndM))
+	}
+	return join(parts, "；"), nil
+}
+
+func (s *ApplicationService) requestSegmentText(ctx context.Context, segments []SegmentRequest) (string, error) {
+	if len(segments) == 0 {
+		return "未选路段", nil
+	}
+	parts := make([]string, 0, len(segments))
+	for _, segment := range segments {
+		road, err := s.roads.Get(ctx, segment.FeatureID)
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, core.SegmentText(road, segment.StartValue(), segment.EndValue()))
+	}
+	return join(parts, "；"), nil
+}
+
+func storedVehicleText(vehicles []core.ApplicationVehicle) string {
+	if len(vehicles) == 0 {
+		return "未填"
+	}
+	parts := make([]string, 0, len(vehicles))
+	for _, vehicle := range vehicles {
+		name := vehicle.VehicleType
+		if vehicle.VehicleType == "其他" && vehicle.Note != nil && !isBlank(*vehicle.Note) {
+			name = *vehicle.Note
+		}
+		parts = append(parts, name+"×"+itoa(vehicle.Quantity))
+	}
+	return join(parts, "、")
+}
+
+func requestVehicleText(vehicles []VehicleRequest) string {
+	if len(vehicles) == 0 {
+		return "未填"
+	}
+	parts := make([]string, 0, len(vehicles))
+	for _, vehicle := range vehicles {
+		if isBlank(vehicle.Type) {
+			continue
+		}
+		name := vehicle.Type
+		if vehicle.Type == "其他" && vehicle.Note != nil && !isBlank(*vehicle.Note) {
+			name = *vehicle.Note
+		}
+		parts = append(parts, name+"×"+itoa(vehicle.CountValue()))
+	}
+	if len(parts) == 0 {
+		return "未填"
+	}
+	return join(parts, "、")
+}
+
+func storedSafetyText(safety []core.ApplicationSafety) string {
+	if len(safety) == 0 {
+		return "无"
+	}
+	parts := make([]string, 0, len(safety))
+	for _, measure := range safety {
+		parts = append(parts, measure.Measure)
+	}
+	return join(parts, "、")
+}
+
+func safetyTextOf(measures []string) string {
+	if len(measures) == 0 {
+		return "无"
+	}
+	return join(measures, "、")
+}
+
+func emptyAsNone(value *string) string {
+	if value == nil || strings.TrimSpace(*value) == "" {
+		return "无"
+	}
+	return *value
+}
+
+/* -------------------------------- 状态与辅助 -------------------------------- */
+
+func (s *ApplicationService) resolveDate(date *core.Date, dateScope string) (*core.Date, error) {
+	if date != nil && !date.IsZero() {
+		return date, nil
+	}
+	scope := strings.ToUpper(strings.TrimSpace(dateScope))
+	switch scope {
+	case "", "ALL":
+		return nil, nil
+	case "TODAY":
+		value := core.DateOf(time.Now())
+		return &value, nil
+	case "TOMORROW":
+		value := core.DateOf(time.Now().AddDate(0, 0, 1))
+		return &value, nil
+	case "YESTERDAY":
+		value := core.DateOf(time.Now().AddDate(0, 0, -1))
+		return &value, nil
+	}
+	return nil, core.Invalid("dateScope 只能是 TODAY / TOMORROW / YESTERDAY / ALL")
+}
+
+func requirePending(app *core.Application) error {
+	if app.Status != core.StatusPending {
+		return core.State("只有待审批的申请可以审批")
+	}
+	return nil
+}
+
+func clearApproval(app *core.Application) {
+	app.ApproverID = nil
+	app.ApproverName = nil
+	app.ApproverDept = nil
+	app.ApprovedAt = nil
+	app.ApprovalOpinion = nil
+	app.ApprovalAction = nil
+	app.AdjustNote = nil
+}
+
+func fillApproval(app *core.Application, user *core.Principal, now time.Time, action core.ApprovalAction,
+	opinion string, adjustNote *string) {
+	approverID := user.ID
+	approverName := user.Name
+	approverDept := user.Unit
+	app.ApproverID = &approverID
+	app.ApproverName = &approverName
+	app.ApproverDept = &approverDept
+	app.ApprovedAt = core.Stamp(now)
+	app.ApprovalAction = &action
+	app.ApprovalOpinion = &opinion
+	app.AdjustNote = adjustNote
+}
+
+func historyEntry(action string, user *core.Principal, changes []core.HistoryChangeVO,
+	now time.Time) core.ApplicationHistory {
+	entry := core.ApplicationHistory{
+		Action:       action,
+		OperatorName: user.Name,
+		OccurredAt:   now,
+	}
+	operatorID := user.ID
+	entry.OperatorID = &operatorID
+	if len(changes) > 0 {
+		if raw, err := json.Marshal(changes); err == nil {
+			text := string(raw)
+			entry.ChangesJSON = &text
+		}
+	}
+	return entry
+}
+
+func parseOccupyType(value string) (core.OccupyType, error) {
+	trimmed := strings.ToUpper(strings.TrimSpace(value))
+	if trimmed == "" {
+		return "", core.Invalid("占道类型只能是 FULL 或 HALF")
+	}
+	switch core.OccupyType(trimmed) {
+	case core.OccupyFull, core.OccupyHalf:
+		return core.OccupyType(trimmed), nil
+	}
+	return "", core.Invalid("占道类型只能是 FULL 或 HALF")
+}
+
+func parseRangeMode(value string) core.RangeMode {
+	trimmed := strings.ToUpper(strings.TrimSpace(value))
+	if trimmed == string(core.RangeAll) {
+		return core.RangeAll
+	}
+	return core.RangeCustom
+}

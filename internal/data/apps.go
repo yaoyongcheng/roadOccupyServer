@@ -1,0 +1,592 @@
+package data
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+
+	"roadoccupy.local/server/internal/core"
+)
+
+const applicationColumns = `a.id, a.code, a.owner_id, a.applicant_unit, a.unit_short, a.contact, a.phone,
+	a.reason, a.purpose, a.apply_date, a.start_time, a.end_time, a.default_occupy, a.status, a.source,
+	a.remark, a.submitted_at, a.approver_id, a.approver_name, a.approver_dept, a.approved_at,
+	a.approval_opinion, a.approval_action, a.adjust_note, a.created_at, a.updated_at`
+
+type AppFilter struct {
+	OwnerID         *int64
+	Statuses        []core.AppStatus
+	ApplyDate       *core.Date
+	OccupyType      string
+	Keyword         string
+	KeywordRoadIDs  []string
+	Sort            string
+	Page            int
+	Size            int
+}
+
+func buildAppWhere(filter AppFilter) (string, []any) {
+	clauses := make([]string, 0, 6)
+	args := make([]any, 0, 12)
+	if filter.OwnerID != nil {
+		clauses = append(clauses, "a.owner_id = ?")
+		args = append(args, *filter.OwnerID)
+	}
+	if len(filter.Statuses) > 0 {
+		placeholders := make([]string, 0, len(filter.Statuses))
+		for _, status := range filter.Statuses {
+			placeholders = append(placeholders, "?")
+			args = append(args, string(status))
+		}
+		clauses = append(clauses, "a.status in ("+strings.Join(placeholders, ", ")+")")
+	}
+	if filter.ApplyDate != nil {
+		clauses = append(clauses, "a.apply_date = ?")
+		args = append(args, string(*filter.ApplyDate))
+	}
+	if strings.TrimSpace(filter.OccupyType) != "" {
+		clauses = append(clauses, "(a.default_occupy = ? or exists (select 1 from occupy_segment s where s.application_id = a.id and s.occupy_type = ?))")
+		args = append(args, filter.OccupyType, filter.OccupyType)
+	}
+	if keyword := strings.TrimSpace(filter.Keyword); keyword != "" {
+		like := "%" + strings.ToLower(keyword) + "%"
+		ors := []string{
+			"lower(a.code) like ?",
+			"lower(a.reason) like ?",
+			"lower(a.purpose) like ?",
+			"lower(a.applicant_unit) like ?",
+			"lower(a.contact) like ?",
+			"lower(a.phone) like ?",
+		}
+		for i := 0; i < 6; i++ {
+			args = append(args, like)
+		}
+		if len(filter.KeywordRoadIDs) > 0 {
+			placeholders := make([]string, 0, len(filter.KeywordRoadIDs))
+			for _, id := range filter.KeywordRoadIDs {
+				placeholders = append(placeholders, "?")
+				args = append(args, id)
+			}
+			ors = append(ors, "exists (select 1 from occupy_segment s3 where s3.application_id = a.id and s3.feature_id in ("+
+				strings.Join(placeholders, ", ")+"))")
+		}
+		clauses = append(clauses, "("+strings.Join(ors, " or ")+")")
+	}
+	if len(clauses) == 0 {
+		return "", args
+	}
+	return " where " + strings.Join(clauses, " and "), args
+}
+
+func orderBy(sort string) string {
+	switch strings.ToUpper(strings.TrimSpace(sort)) {
+	case "SUBMIT_ASC":
+		return " order by a.submitted_at asc"
+	case "APPLY_DATE_ASC":
+		return " order by a.apply_date asc, a.start_time asc"
+	default:
+		return " order by a.updated_at desc"
+	}
+}
+
+func scanApplication(row interface{ Scan(...any) error }) (*core.Application, error) {
+	var app core.Application
+	var applyDate sql.NullTime
+	var defaultOccupy, status, source string
+	var remark, approverName, approverDept, approvalOpinion, approvalAction, adjustNote sql.NullString
+	var approverID sql.NullInt64
+	var submittedAt, approvedAt sql.NullTime
+	err := row.Scan(&app.ID, &app.Code, &app.OwnerID, &app.ApplicantUnit, &app.UnitShort, &app.Contact,
+		&app.Phone, &app.Reason, &app.Purpose, &applyDate, &app.StartTime, &app.EndTime, &defaultOccupy,
+		&status, &source, &remark, &submittedAt, &approverID, &approverName, &approverDept, &approvedAt,
+		&approvalOpinion, &approvalAction, &adjustNote, &app.CreatedAt, &app.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	app.ApplyDate = dateOf(applyDate)
+	app.DefaultOccupy = core.OccupyType(defaultOccupy)
+	app.Status = core.AppStatus(status)
+	app.Source = core.OccupySource(source)
+	app.Remark = strPtr(remark)
+	app.SubmittedAt = stampOf(submittedAt)
+	app.ApproverID = int64Ptr(approverID)
+	app.ApproverName = strPtr(approverName)
+	app.ApproverDept = strPtr(approverDept)
+	app.ApprovedAt = stampOf(approvedAt)
+	app.ApprovalOpinion = strPtr(approvalOpinion)
+	if approvalAction.Valid && approvalAction.String != "" {
+		action := core.ApprovalAction(approvalAction.String)
+		app.ApprovalAction = &action
+	}
+	app.AdjustNote = strPtr(adjustNote)
+	app.Segments = make([]core.ApplicationSegment, 0)
+	app.Vehicles = make([]core.ApplicationVehicle, 0)
+	app.Safety = make([]core.ApplicationSafety, 0)
+	app.History = make([]core.ApplicationHistory, 0)
+	return &app, nil
+}
+
+// ListApplications 对应 JPA Specification + PageRequest + Sort 的行为。
+func ListApplications(ctx context.Context, ex Ex, filter AppFilter) ([]*core.Application, int64, error) {
+	where, args := buildAppWhere(filter)
+	var total int64
+	countSQL := "select count(*) from occupy_application a" + where
+	if err := ex.QueryRowContext(ctx, countSQL, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	page := filter.Page
+	if page < 0 {
+		page = 0
+	}
+	size := filter.Size
+	if size < 1 {
+		size = 1
+	}
+	if size > 100 {
+		size = 100
+	}
+	listSQL := "select " + applicationColumns + " from occupy_application a" + where + orderBy(filter.Sort) +
+		" limit ? offset ?"
+	listArgs := append(append([]any{}, args...), size, page*size)
+	rows, err := ex.QueryContext(ctx, listSQL, listArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	apps := make([]*core.Application, 0, size)
+	for rows.Next() {
+		app, err := scanApplication(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		apps = append(apps, app)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if err := loadChildren(ctx, ex, apps); err != nil {
+		return nil, 0, err
+	}
+	return apps, total, nil
+}
+
+// FindAllApplications 不分页取全量，对应 Java 的 repository.findAll(spec)
+// （工作台统计待审批里的冲突数需要拉全量，不能按页截断）。
+func FindAllApplications(ctx context.Context, ex Ex, filter AppFilter) ([]*core.Application, error) {
+	where, args := buildAppWhere(filter)
+	query := "select " + applicationColumns + " from occupy_application a" + where + orderBy(filter.Sort)
+	rows, err := ex.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	apps := make([]*core.Application, 0, 32)
+	for rows.Next() {
+		app, err := scanApplication(rows)
+		if err != nil {
+			return nil, err
+		}
+		apps = append(apps, app)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := loadChildren(ctx, ex, apps); err != nil {
+		return nil, err
+	}
+	return apps, nil
+}
+
+// FindApplicationsByDateAndStatuses 冲突判定的候选池。
+func FindApplicationsByDateAndStatuses(ctx context.Context, ex Ex, date core.Date, statuses []core.AppStatus) ([]*core.Application, error) {
+	if len(statuses) == 0 {
+		return []*core.Application{}, nil
+	}
+	placeholders := make([]string, 0, len(statuses))
+	args := []any{string(date)}
+	for _, status := range statuses {
+		placeholders = append(placeholders, "?")
+		args = append(args, string(status))
+	}
+	query := "select " + applicationColumns + " from occupy_application a where a.apply_date = ? and a.status in (" +
+		strings.Join(placeholders, ", ") + ")"
+	rows, err := ex.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	apps := make([]*core.Application, 0, 16)
+	for rows.Next() {
+		app, err := scanApplication(rows)
+		if err != nil {
+			return nil, err
+		}
+		apps = append(apps, app)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := loadChildren(ctx, ex, apps); err != nil {
+		return nil, err
+	}
+	return apps, nil
+}
+
+func FindApplicationsByDateAndStatus(ctx context.Context, ex Ex, date core.Date, status core.AppStatus) ([]*core.Application, error) {
+	return FindApplicationsByDateAndStatuses(ctx, ex, date, []core.AppStatus{status})
+}
+
+func FindApplicationsByStatusAndDateLTE(ctx context.Context, ex Ex, status core.AppStatus, date core.Date) ([]*core.Application, error) {
+	query := "select " + applicationColumns +
+		" from occupy_application a where a.status = ? and a.apply_date <= ?"
+	rows, err := ex.QueryContext(ctx, query, string(status), string(date))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	apps := make([]*core.Application, 0, 16)
+	for rows.Next() {
+		app, err := scanApplication(rows)
+		if err != nil {
+			return nil, err
+		}
+		apps = append(apps, app)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := loadChildren(ctx, ex, apps); err != nil {
+		return nil, err
+	}
+	return apps, nil
+}
+
+func FindApplicationByID(ctx context.Context, ex Ex, id int64) (*core.Application, error) {
+	row := ex.QueryRowContext(ctx, "select "+applicationColumns+" from occupy_application a where a.id = ?", id)
+	app, err := scanApplication(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := loadChildren(ctx, ex, []*core.Application{app}); err != nil {
+		return nil, err
+	}
+	return app, nil
+}
+
+func FindApplicationsByIDs(ctx context.Context, ex Ex, ids []int64) ([]*core.Application, error) {
+	if len(ids) == 0 {
+		return []*core.Application{}, nil
+	}
+	placeholders := make([]string, 0, len(ids))
+	args := make([]any, 0, len(ids))
+	for _, id := range ids {
+		placeholders = append(placeholders, "?")
+		args = append(args, id)
+	}
+	query := "select " + applicationColumns + " from occupy_application a where a.id in (" +
+		strings.Join(placeholders, ", ") + ")"
+	rows, err := ex.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	apps := make([]*core.Application, 0, len(ids))
+	for rows.Next() {
+		app, err := scanApplication(rows)
+		if err != nil {
+			return nil, err
+		}
+		apps = append(apps, app)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := loadChildren(ctx, ex, apps); err != nil {
+		return nil, err
+	}
+	return apps, nil
+}
+
+func CountApplicationsByStatus(ctx context.Context, ex Ex, status core.AppStatus) (int64, error) {
+	var total int64
+	err := ex.QueryRowContext(ctx, "select count(*) from occupy_application where status = ?", string(status)).Scan(&total)
+	return total, err
+}
+
+func CountApplicationsByDateAndStatus(ctx context.Context, ex Ex, date core.Date, status core.AppStatus) (int64, error) {
+	var total int64
+	err := ex.QueryRowContext(ctx, "select count(*) from occupy_application where apply_date = ? and status = ?",
+		string(date), string(status)).Scan(&total)
+	return total, err
+}
+
+/* ------------------------------- 子表加载 ------------------------------- */
+
+func loadChildren(ctx context.Context, ex Ex, apps []*core.Application) error {
+	if len(apps) == 0 {
+		return nil
+	}
+	byID := make(map[int64]*core.Application, len(apps))
+	ids := make([]any, 0, len(apps))
+	for _, app := range apps {
+		byID[app.ID] = app
+		ids = append(ids, app.ID)
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+
+	if err := loadSegments(ctx, ex, ids, placeholders, byID); err != nil {
+		return err
+	}
+	if err := loadVehicles(ctx, ex, ids, placeholders, byID); err != nil {
+		return err
+	}
+	if err := loadSafety(ctx, ex, ids, placeholders, byID); err != nil {
+		return err
+	}
+	return loadHistory(ctx, ex, ids, placeholders, byID)
+}
+
+func loadSegments(ctx context.Context, ex Ex, ids []any, placeholders string, byID map[int64]*core.Application) error {
+	rows, err := ex.QueryContext(ctx,
+		`select id, application_id, feature_id, range_mode, start_m, end_m, occupy_type, sort_no
+		 from occupy_segment where application_id in (`+placeholders+`) order by application_id, sort_no, id`, ids...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seg core.ApplicationSegment
+		var rangeMode, occupyType string
+		if err := rows.Scan(&seg.ID, &seg.ApplicationID, &seg.FeatureID, &rangeMode, &seg.StartM, &seg.EndM,
+			&occupyType, &seg.SortNo); err != nil {
+			return err
+		}
+		seg.RangeMode = core.RangeMode(rangeMode)
+		seg.OccupyType = core.OccupyType(occupyType)
+		if app, ok := byID[seg.ApplicationID]; ok {
+			app.Segments = append(app.Segments, seg)
+		}
+	}
+	return rows.Err()
+}
+
+func loadVehicles(ctx context.Context, ex Ex, ids []any, placeholders string, byID map[int64]*core.Application) error {
+	rows, err := ex.QueryContext(ctx,
+		`select id, application_id, vehicle_type, quantity, note, sort_no
+		 from occupy_vehicle where application_id in (`+placeholders+`) order by application_id, sort_no, id`, ids...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var vehicle core.ApplicationVehicle
+		var note sql.NullString
+		if err := rows.Scan(&vehicle.ID, &vehicle.ApplicationID, &vehicle.VehicleType, &vehicle.Quantity,
+			&note, &vehicle.SortNo); err != nil {
+			return err
+		}
+		vehicle.Note = strPtr(note)
+		if app, ok := byID[vehicle.ApplicationID]; ok {
+			app.Vehicles = append(app.Vehicles, vehicle)
+		}
+	}
+	return rows.Err()
+}
+
+func loadSafety(ctx context.Context, ex Ex, ids []any, placeholders string, byID map[int64]*core.Application) error {
+	rows, err := ex.QueryContext(ctx,
+		`select id, application_id, measure, sort_no
+		 from occupy_safety where application_id in (`+placeholders+`) order by application_id, sort_no, id`, ids...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var safety core.ApplicationSafety
+		if err := rows.Scan(&safety.ID, &safety.ApplicationID, &safety.Measure, &safety.SortNo); err != nil {
+			return err
+		}
+		if app, ok := byID[safety.ApplicationID]; ok {
+			app.Safety = append(app.Safety, safety)
+		}
+	}
+	return rows.Err()
+}
+
+func loadHistory(ctx context.Context, ex Ex, ids []any, placeholders string, byID map[int64]*core.Application) error {
+	rows, err := ex.QueryContext(ctx,
+		`select id, application_id, action, operator_id, operator_name, occurred_at, changes_json
+		 from application_history where application_id in (`+placeholders+`)
+		 order by application_id, occurred_at, id`, ids...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var entry core.ApplicationHistory
+		var operatorID sql.NullInt64
+		var occurredAt sql.NullTime
+		var changes sql.NullString
+		if err := rows.Scan(&entry.ID, &entry.ApplicationID, &entry.Action, &operatorID, &entry.OperatorName,
+			&occurredAt, &changes); err != nil {
+			return err
+		}
+		entry.OperatorID = int64Ptr(operatorID)
+		if occurredAt.Valid {
+			entry.OccurredAt = occurredAt.Time
+		}
+		entry.ChangesJSON = strPtr(changes)
+		if app, ok := byID[entry.ApplicationID]; ok {
+			app.History = append(app.History, entry)
+		}
+	}
+	return rows.Err()
+}
+
+/* -------------------------------- 写入 -------------------------------- */
+
+func InsertApplication(ctx context.Context, ex Ex, app *core.Application) (int64, error) {
+	res, err := ex.ExecContext(ctx,
+		`insert into occupy_application (code, owner_id, applicant_unit, unit_short, contact, phone, reason, purpose,
+			apply_date, start_time, end_time, default_occupy, status, source, remark, submitted_at,
+			approver_id, approver_name, approver_dept, approved_at, approval_opinion, approval_action,
+			adjust_note, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		app.Code, app.OwnerID, app.ApplicantUnit, app.UnitShort, app.Contact, app.Phone, app.Reason, app.Purpose,
+		string(app.ApplyDate), app.StartTime, app.EndTime, string(app.DefaultOccupy), string(app.Status),
+		string(app.Source), nullableString(app.Remark), nullableStamp(app.SubmittedAt), nullableID(app.ApproverID),
+		nullableString(app.ApproverName), nullableString(app.ApproverDept), nullableStamp(app.ApprovedAt),
+		nullableString(app.ApprovalOpinion), nullableAction(app.ApprovalAction), nullableString(app.AdjustNote),
+		stampValue(app.CreatedAt), stampValue(app.UpdatedAt))
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func UpdateApplication(ctx context.Context, ex Ex, app *core.Application) error {
+	_, err := ex.ExecContext(ctx,
+		`update occupy_application set applicant_unit = ?, unit_short = ?, contact = ?, phone = ?, reason = ?,
+			purpose = ?, apply_date = ?, start_time = ?, end_time = ?, default_occupy = ?, status = ?, source = ?,
+			remark = ?, submitted_at = ?, approver_id = ?, approver_name = ?, approver_dept = ?, approved_at = ?,
+			approval_opinion = ?, approval_action = ?, adjust_note = ?, updated_at = ?
+		 where id = ?`,
+		app.ApplicantUnit, app.UnitShort, app.Contact, app.Phone, app.Reason, app.Purpose, string(app.ApplyDate),
+		app.StartTime, app.EndTime, string(app.DefaultOccupy), string(app.Status), string(app.Source),
+		nullableString(app.Remark), nullableStamp(app.SubmittedAt), nullableID(app.ApproverID),
+		nullableString(app.ApproverName), nullableString(app.ApproverDept), nullableStamp(app.ApprovedAt),
+		nullableString(app.ApprovalOpinion), nullableAction(app.ApprovalAction), nullableString(app.AdjustNote),
+		stampValue(app.UpdatedAt), app.ID)
+	return err
+}
+
+func ReplaceSegments(ctx context.Context, ex Ex, appID int64, segments []core.ApplicationSegment) error {
+	if _, err := ex.ExecContext(ctx, `delete from occupy_segment where application_id = ?`, appID); err != nil {
+		return err
+	}
+	if len(segments) == 0 {
+		return nil
+	}
+	var builder strings.Builder
+	builder.WriteString(`insert into occupy_segment (application_id, feature_id, range_mode, start_m, end_m, occupy_type, sort_no) values `)
+	args := make([]any, 0, len(segments)*7)
+	for i, seg := range segments {
+		if i > 0 {
+			builder.WriteString(", ")
+		}
+		builder.WriteString("(?, ?, ?, ?, ?, ?, ?)")
+		args = append(args, appID, seg.FeatureID, string(seg.RangeMode), seg.StartM, seg.EndM, string(seg.OccupyType), seg.SortNo)
+	}
+	_, err := ex.ExecContext(ctx, builder.String(), args...)
+	return err
+}
+
+func ReplaceVehicles(ctx context.Context, ex Ex, appID int64, vehicles []core.ApplicationVehicle) error {
+	if _, err := ex.ExecContext(ctx, `delete from occupy_vehicle where application_id = ?`, appID); err != nil {
+		return err
+	}
+	if len(vehicles) == 0 {
+		return nil
+	}
+	var builder strings.Builder
+	builder.WriteString(`insert into occupy_vehicle (application_id, vehicle_type, quantity, note, sort_no) values `)
+	args := make([]any, 0, len(vehicles)*5)
+	for i, vehicle := range vehicles {
+		if i > 0 {
+			builder.WriteString(", ")
+		}
+		builder.WriteString("(?, ?, ?, ?, ?)")
+		args = append(args, appID, vehicle.VehicleType, vehicle.Quantity, nullableString(vehicle.Note), vehicle.SortNo)
+	}
+	_, err := ex.ExecContext(ctx, builder.String(), args...)
+	return err
+}
+
+func ReplaceSafety(ctx context.Context, ex Ex, appID int64, measures []core.ApplicationSafety) error {
+	if _, err := ex.ExecContext(ctx, `delete from occupy_safety where application_id = ?`, appID); err != nil {
+		return err
+	}
+	if len(measures) == 0 {
+		return nil
+	}
+	var builder strings.Builder
+	builder.WriteString(`insert into occupy_safety (application_id, measure, sort_no) values `)
+	args := make([]any, 0, len(measures)*3)
+	for i, safety := range measures {
+		if i > 0 {
+			builder.WriteString(", ")
+		}
+		builder.WriteString("(?, ?, ?)")
+		args = append(args, appID, safety.Measure, safety.SortNo)
+	}
+	_, err := ex.ExecContext(ctx, builder.String(), args...)
+	return err
+}
+
+// InsertHistory 只追加，不删除（与 JPA 的 history 关联一致）。
+func InsertHistory(ctx context.Context, ex Ex, appID int64, entries []core.ApplicationHistory) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	var builder strings.Builder
+	builder.WriteString(`insert into application_history (application_id, action, operator_id, operator_name, occurred_at, changes_json) values `)
+	args := make([]any, 0, len(entries)*6)
+	for i, entry := range entries {
+		if i > 0 {
+			builder.WriteString(", ")
+		}
+		builder.WriteString("(?, ?, ?, ?, ?, ?)")
+		args = append(args, appID, entry.Action, nullableID(entry.OperatorID), entry.OperatorName,
+			entry.OccurredAt, nullableString(entry.ChangesJSON))
+	}
+	_, err := ex.ExecContext(ctx, builder.String(), args...)
+	return err
+}
+
+func DeleteApplication(ctx context.Context, ex Ex, id int64) error {
+	_, err := ex.ExecContext(ctx, `delete from occupy_application where id = ?`, id)
+	return err
+}
+
+func IsForeignKeyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "Error 1452") || strings.Contains(msg, "Error 1062") ||
+		strings.Contains(msg, "a foreign key constraint fails") || strings.Contains(msg, "Duplicate entry")
+}
+
+func describe(err error) string {
+	if err == nil {
+		return ""
+	}
+	return fmt.Sprintf("%v", err)
+}
