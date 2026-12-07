@@ -24,13 +24,12 @@ public final class MapProjector {
     /** 视口宽度固定 400，高度按厂区真实宽高比换算。 */
     public static final double VIEW_W = 400d;
     /**
-     * 取景宽高比：对齐源系统地图页的观感——手机端是竖屏，
-     * 地图按 400×440 取景，厂房铺满宽度、上下留出厂区周边的路网，
-     * 容器按同一个比例定高，画面正好铺满不留白边。
+     * 取景宽高比：把厂区连同外围的黄金园路、龙家湖大桥一起框进来，
+     * 内容本身接近 1.3，按这个比例取景不裁道路、也不留大片空白。
      */
-    private static final double VIEW_ASPECT = 400d / 440d;
+    private static final double VIEW_ASPECT = 1.3d;
     /** 取景四周留白（占厂区外接矩形的比例），把厂区外的一圈道路也带进画面。 */
-    private static final double VIEW_PAD = 0.055d;
+    private static final double VIEW_PAD = 0.085d;
     /** 建筑名字号（视口单位）：源系统是青蓝色小字，手机端要再放大一档才看得清。 */
     private static final double LABEL_SIZE = 7.6d;
     /** 1 度纬度约 110540 米；经度按 cos(纬度) 收缩。 */
@@ -232,6 +231,15 @@ public final class MapProjector {
         }
         if (minX >= maxX || minY >= maxY) {
             throw new IllegalStateException("源系统地图没有有效坐标");
+        }
+        // 外围道路（黄金园路、龙家湖大桥等）也要进画面，否则取景会把它们裁在外面
+        for (MapContextRoads.Road road : MapContextRoads.all()) {
+            for (double[] pt : road.points) {
+                minX = Math.min(minX, pt[0]);
+                maxX = Math.max(maxX, pt[0]);
+                minY = Math.min(minY, pt[1]);
+                maxY = Math.max(maxY, pt[1]);
+            }
         }
         double cosLat = Math.cos(Math.toRadians((minY + maxY) / 2));
         // 换算成米后加留白，再按容器宽高比补齐（只扩不裁），渲染时容器里不会留空边
@@ -467,6 +475,23 @@ public final class MapProjector {
         }
         svg.append("</g>");
 
+        // 外围道路：黄金园路、黄金园路辅路、龙家湖大桥、武咸路在源系统里是底图瓦片画的，
+        // 接口不返回，这里按固化的中心线重画（白边 + 路面），宽度按米换算
+        svg.append("<g class=\"context-roads\" fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">");
+        for (MapContextRoads.Road road : MapContextRoads.all()) {
+            List<double[]> points = new ArrayList<>();
+            for (double[] pt : road.points) {
+                points.add(pt);
+            }
+            String line = polylineOf(points, projector);
+            double width = road.widthM * projector.scale;
+            svg.append("<polyline points=\"").append(line).append("\" stroke=\"").append(road.casing)
+                    .append("\" stroke-width=\"").append(fmt(width + 1.6d)).append("\"/>");
+            svg.append("<polyline points=\"").append(line).append("\" stroke=\"").append(road.fill)
+                    .append("\" stroke-width=\"").append(fmt(width)).append("\"/>");
+        }
+        svg.append("</g>");
+
         // 路网：先描一层略深的边，再铺源系统线色，细线放大后也不会糊
         svg.append("<g fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">");
         for (LineShape line : lines) {
@@ -522,8 +547,48 @@ public final class MapProjector {
         }
         svg.append("</g>");
 
+        appendContextLabels(svg, projector, viewW, viewH);
         svg.append("</svg>");
         return svg.toString();
+    }
+
+    /**
+     * 外围道路路名：沿道路走向旋转（南北向的路名就是竖排），取折线中部，
+     * 越界的文字夹回画面内，避免贴边被裁成半截。
+     */
+    private static void appendContextLabels(StringBuilder svg, Projector projector, int viewW, int viewH) {
+        StringBuilder group = new StringBuilder(512);
+        for (MapContextRoads.Road road : MapContextRoads.all()) {
+            if (!road.label || road.points.length < 2) {
+                continue;
+            }
+            int mid = (int) Math.round(road.labelAt * (road.points.length - 1));
+            double[] cur = road.points[mid];
+            double[] prev = road.points[Math.max(0, mid - 1)];
+            double[] next = road.points[Math.min(road.points.length - 1, mid + 1)];
+            double x = projector.x(cur[0]);
+            double y = projector.y(cur[1]);
+            double dx = projector.x(next[0]) - projector.x(prev[0]);
+            double dy = projector.y(next[1]) - projector.y(prev[1]);
+            double angle = Math.toDegrees(Math.atan2(dy, dx));
+            // 保持文字不倒着写：竖排时统一成从下往上读
+            if (angle > 90d || angle < -90d) {
+                angle += 180d;
+            }
+            x = Math.min(Math.max(x, 20d), viewW - 20d);
+            y = Math.min(Math.max(y, 14d), viewH - 12d);
+            group.append("<text x=\"").append(fmt(round(x))).append("\" y=\"").append(fmt(round(y)))
+                    .append("\" font-size=\"7\" transform=\"rotate(").append(fmt(Math.round(angle * 10) / 10d))
+                    .append(' ').append(fmt(round(x))).append(' ').append(fmt(round(y))).append(")\">")
+                    .append(road.name).append("</text>");
+        }
+        if (group.length() == 0) {
+            return;
+        }
+        svg.append("<g class=\"context-labels\" fill=\"#5D6B7A\" font-size=\"7\" font-weight=\"600\"")
+                .append(" text-anchor=\"middle\" font-family=\"-apple-system,BlinkMacSystemFont,'PingFang SC',")
+                .append("'Microsoft YaHei',sans-serif\" paint-order=\"stroke\" stroke=\"#FFFFFF\"")
+                .append(" stroke-width=\"1.6\" stroke-linejoin=\"round\">").append(group).append("</g>");
     }
 
     /** 中文按 1 个字宽、ASCII 按 0.56 个字宽估标签宽度，用于避让判断。 */

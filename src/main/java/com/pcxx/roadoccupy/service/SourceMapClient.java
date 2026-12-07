@@ -264,6 +264,11 @@ public class SourceMapClient {
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS * 3);
             conn.setRequestProperty("Authorization", token.startsWith("Bearer ") ? token : "Bearer " + token);
+            // 源系统原地覆盖同一个预览图地址（id 不变、文件名按截图时间变），
+            // 中间层一旦缓存就会「同步了还是旧图」，这里显式禁用缓存
+            conn.setUseCaches(false);
+            conn.setRequestProperty("Cache-Control", "no-cache");
+            conn.setRequestProperty("Pragma", "no-cache");
             int status = conn.getResponseCode();
             if (status >= 400) {
                 throw new SourceUnavailableException("源系统图片返回 HTTP " + status);
