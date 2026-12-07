@@ -22,14 +22,19 @@ public class RoadCatalog {
 
     private final RoadRepository roadRepository;
     private final SourceMapService sourceMapService;
+    private final MapSnapshotService mapSnapshotService;
 
     private volatile Map<String, Road> cache;
     private volatile SourceMapService.Snapshot sourceSnapshot;
     private volatile Map<String, Road> sourceCache;
+    private volatile MapSnapshotService.DbSnapshot storedSnapshot;
+    private volatile Map<String, Road> storedCache;
 
-    public RoadCatalog(RoadRepository roadRepository, SourceMapService sourceMapService) {
+    public RoadCatalog(RoadRepository roadRepository, SourceMapService sourceMapService,
+            MapSnapshotService mapSnapshotService) {
         this.roadRepository = roadRepository;
         this.sourceMapService = sourceMapService;
+        this.mapSnapshotService = mapSnapshotService;
     }
 
     public List<Road> all() {
@@ -78,6 +83,8 @@ public class RoadCatalog {
         this.legacy = null;
         this.sourceCache = null;
         this.sourceSnapshot = null;
+        this.storedCache = null;
+        this.storedSnapshot = null;
         cache();
     }
 
@@ -103,6 +110,25 @@ public class RoadCatalog {
     }
 
     private Map<String, Road> cache() {
+        // 优先级与 MapService 一致：库里快照 → 源系统实时 → 本地旧表
+        MapSnapshotService.DbSnapshot stored = mapSnapshotService.current();
+        if (stored != null) {
+            Map<String, Road> value = storedCache;
+            if (value == null || storedSnapshot != stored) {
+                synchronized (this) {
+                    if (storedCache == null || storedSnapshot != stored) {
+                        Map<String, Road> loaded = new LinkedHashMap<>();
+                        for (Road road : stored.roads) {
+                            loaded.put(road.getFeatureId(), road);
+                        }
+                        storedSnapshot = stored;
+                        storedCache = loaded;
+                    }
+                    value = storedCache;
+                }
+            }
+            return value;
+        }
         SourceMapService.Snapshot snapshot = sourceMapService.snapshot();
         if (snapshot != null) {
             Map<String, Road> source = sourceCache;

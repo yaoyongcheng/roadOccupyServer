@@ -6,6 +6,7 @@ import javax.persistence.Column;
 import javax.persistence.Entity;
 import javax.persistence.Id;
 import javax.persistence.Table;
+import javax.persistence.Transient;
 
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -52,4 +53,11 @@ public class Road {
 
     @Column(name = "sort_no", nullable = false)
     private int sortNo;
+
+    /**
+     * 源系统原始经纬度串（"lng,lat;lng,lat"）。
+     * <p>仅供地图快照同步写库使用，不进 {@code road} 表结构。</p>
+     */
+    @Transient
+    private String sourceGeometry;
 }

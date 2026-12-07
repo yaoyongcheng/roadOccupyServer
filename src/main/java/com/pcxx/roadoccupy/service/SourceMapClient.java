@@ -1,6 +1,7 @@
 package com.pcxx.roadoccupy.service;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -69,12 +70,51 @@ public class SourceMapClient {
         public final List<JsonNode> points = new ArrayList<>();
     }
 
-    public RawMap fetch(CredentialSecretVO credential) {
-        AppProperties.Integration conf = properties.getIntegration();
-        String authBase = trimSlash(conf.getMapAuthBase());
-        String apiBase = trimSlash(conf.getMapApiBase());
+    /** 源系统登录会话：一次同步共用同一个令牌，避免反复登录。 */
+    public static class Session {
+        private final String token;
 
-        String token = login(authBase, credential.getAccount(), credential.getPassword());
+        Session(String token) {
+            this.token = token;
+        }
+    }
+
+    /** 地图版本元数据（/map-versions/{id}）。 */
+    public static class VersionInfo {
+        public long id;
+        public String projectId;
+        public String projectName;
+        public String versionName;
+        public String description;
+        public boolean active;
+        public String updatedAt;
+    }
+
+    /** 版本预览图元数据（/map-version-pictures/version/{id}）。 */
+    public static class PictureInfo {
+        public long pictureId;
+        public long versionId;
+        public String name;
+        public String url;
+    }
+
+    /** 登录并返回会话；调用方负责在同一个会话里取完全部资源。 */
+    public Session open(CredentialSecretVO credential) {
+        AppProperties.Integration conf = properties.getIntegration();
+        String token = login(trimSlash(conf.getMapAuthBase()), credential.getAccount(),
+                credential.getPassword());
+        return new Session(token);
+    }
+
+    public RawMap fetch(CredentialSecretVO credential) {
+        return fetch(open(credential));
+    }
+
+    public RawMap fetch(Session session) {
+        AppProperties.Integration conf = properties.getIntegration();
+        String apiBase = trimSlash(conf.getMapApiBase());
+        String token = session.token;
+
         RawMap map = new RawMap();
 
         String query = "project_id=" + conf.getMapProjectId() + "&map_version_id=" + conf.getMapVersionId();
@@ -117,6 +157,51 @@ public class SourceMapClient {
         log.info("源系统地图已拉取 polygons={} polylines={} points={}", map.polygons.size(),
                 map.polylines.size(), map.points.size());
         return map;
+    }
+
+    /** 版本元数据；取不到返回 null（不阻断同步）。 */
+    public VersionInfo version(Session session, long versionId) {
+        try {
+            JsonNode data = getJson(trimSlash(properties.getIntegration().getMapApiBase())
+                    + "/api/map/map-versions/" + versionId, session.token);
+            VersionInfo info = new VersionInfo();
+            info.id = data.path("id").asLong(versionId);
+            info.projectId = data.path("project_id").asText("");
+            info.projectName = data.path("project_name").asText("");
+            info.versionName = data.path("version_name").asText("");
+            info.description = data.path("description").asText("");
+            info.active = data.path("is_use").asInt(0) == 1;
+            info.updatedAt = data.path("updated_at").asText("");
+            return info;
+        } catch (RuntimeException ex) {
+            log.warn("源系统版本元数据读取失败，按版本号继续：{}", ex.getMessage());
+            return null;
+        }
+    }
+
+    /** 版本预览图元数据；没有截图时返回 null（不阻断同步）。 */
+    public PictureInfo picture(Session session, long versionId) {
+        try {
+            JsonNode data = getJson(trimSlash(properties.getIntegration().getMapApiBase())
+                    + "/api/map/map-version-pictures/version/" + versionId, session.token);
+            if (!data.isObject() || data.isNull()) {
+                return null;
+            }
+            PictureInfo info = new PictureInfo();
+            info.pictureId = data.path("id").asLong(0);
+            info.versionId = data.path("map_version_id").asLong(versionId);
+            info.name = data.path("picture_name").asText("");
+            info.url = data.path("map_version_picture").asText("");
+            return info.url.isEmpty() ? null : info;
+        } catch (RuntimeException ex) {
+            log.warn("源系统版本预览图不存在，跳过：{}", ex.getMessage());
+            return null;
+        }
+    }
+
+    /** 下载预览图二进制（PNG）。 */
+    public byte[] image(Session session, PictureInfo picture) {
+        return download(picture.url, session.token);
     }
 
     /* ------------------------------- 登录流程 ------------------------------- */
@@ -168,6 +253,37 @@ public class SourceMapClient {
 
     private JsonNode getJson(String url, String token) {
         return request(url, "GET", null, token);
+    }
+
+    /** 图片这类二进制资源：直接读流，不走 JSON 解析。 */
+    private byte[] download(String url, String token) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS * 3);
+            conn.setRequestProperty("Authorization", token.startsWith("Bearer ") ? token : "Bearer " + token);
+            int status = conn.getResponseCode();
+            if (status >= 400) {
+                throw new SourceUnavailableException("源系统图片返回 HTTP " + status);
+            }
+            try (InputStream in = conn.getInputStream();
+                    ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(8192, conn.getContentLength()))) {
+                byte[] buffer = new byte[8192];
+                int read;
+                while ((read = in.read(buffer)) > 0) {
+                    out.write(buffer, 0, read);
+                }
+                return out.toByteArray();
+            }
+        } catch (IOException ex) {
+            throw new SourceUnavailableException("源系统图片下载失败：" + url, ex);
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
     }
 
     private JsonNode postJson(String url, String body) {
