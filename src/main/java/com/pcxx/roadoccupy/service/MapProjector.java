@@ -24,12 +24,15 @@ public final class MapProjector {
     /** 视口宽度固定 400，高度按厂区真实宽高比换算。 */
     public static final double VIEW_W = 400d;
     /**
-     * 取景宽高比：手机端地图容器接近 1.4（470×336），底图按这个比例取景，
-     * 渲染时不会上下留白，厂区也能撑满屏幕。
+     * 取景宽高比：对齐源系统地图页的观感——手机端是竖屏，
+     * 地图按 400×440 取景，厂房铺满宽度、上下留出厂区周边的路网，
+     * 容器按同一个比例定高，画面正好铺满不留白边。
      */
-    private static final double VIEW_ASPECT = 1.4d;
-    /** 取景四周留白（占厂区外接矩形的比例），让边上的道路自然被裁切。 */
-    private static final double VIEW_PAD = 0.03d;
+    private static final double VIEW_ASPECT = 400d / 440d;
+    /** 取景四周留白（占厂区外接矩形的比例），把厂区外的一圈道路也带进画面。 */
+    private static final double VIEW_PAD = 0.055d;
+    /** 建筑名字号（视口单位）：源系统是青蓝色小字，手机端要再放大一档才看得清。 */
+    private static final double LABEL_SIZE = 7.6d;
     /** 1 度纬度约 110540 米；经度按 cos(纬度) 收缩。 */
     private static final double METERS_PER_LAT = 110540d;
     private static final double METERS_PER_LNG = 111320d;
@@ -441,7 +444,9 @@ public final class MapProjector {
 
     /**
      * 底图 SVG：地块与道路直接采用源系统的配色（灰底白厂房 + 浅绿路网），
-     * 与源系统地图编辑器看到的一致；建筑名按需要标，路名留给前端选中时标。
+     * 建筑名按源系统的样式逐块标成青蓝色小字（允许压出建筑外框，和源图一致）；
+     * 路名不画在底图上——源图里也只有零星几条，密度太高会糊住厂房，
+     * 前端选中路段时再单独标。
      */
     private static String buildSvg(List<Parcel> polygons, List<LineShape> lines, Projector projector, int viewW,
             int viewH) {
@@ -475,9 +480,10 @@ public final class MapProjector {
         }
         svg.append("</g>");
 
-        // 建筑名：只标进得去的地块，按宽高自适应，放不下就跳过
-        svg.append("<g font-family=\"-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif\"")
-                .append(" fill=\"#75818f\" text-anchor=\"middle\">");
+        // 建筑名：源系统把每个厂房的名称直接压在地块中间（青蓝色、无描边、可溢出外框），
+        // 按面积从大到小依次放，和已放好的标签撞得太狠就跳过，避免密处堆字
+        svg.append("<g class=\"labels\" font-family=\"-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif\"")
+                .append(" fill=\"#3FA5C6\" text-anchor=\"middle\">");
         List<Parcel> named = new ArrayList<>();
         for (Parcel parcel : polygons) {
             if (!parcel.name.startsWith("区块")) {
@@ -488,29 +494,45 @@ public final class MapProjector {
         List<double[]> placed = new ArrayList<>();
         for (Parcel parcel : named) {
             double[] b = boxOf(parcel.projected);
-            int chars = parcel.name.length();
-            double size = Math.min(6.4, Math.max(4.4, Math.min((b[2] - 6) / Math.max(1, chars), b[3] / 2.8)));
-            if (size < 4.6 || b[2] < 32 || b[3] < 16) {
+            // 零星小面（几平米的机位、井盖之类）不标，否则满屏碎字
+            if (b[2] < 10d || b[3] < 7d) {
                 continue;
             }
-            double cx = b[4], cy = b[5];
-            boolean overlap = false;
+            double cx = Math.min(Math.max(b[4], 10d), viewW - 10d);
+            double cy = Math.min(Math.max(b[5], 8d), viewH - 6d);
+            double textW = labelWidth(parcel.name, LABEL_SIZE);
+            double textH = LABEL_SIZE * 1.15d;
+            boolean crowded = false;
             for (double[] other : placed) {
-                if (Math.abs(other[4] - cx) < (other[2] + b[2]) / 2 && Math.abs(other[5] - cy) < (other[3] + b[3]) / 2) {
-                    overlap = true;
+                double dx = Math.abs(other[0] - cx) * 2 / (other[2] + textW);
+                double dy = Math.abs(other[1] - cy) * 2 / (other[3] + textH);
+                // 两个方向都重叠超过一半才算撞上，允许标签互相轻微擦边
+                if (dx < 0.5d && dy < 0.5d) {
+                    crowded = true;
                     break;
                 }
             }
-            if (overlap) {
+            if (crowded) {
                 continue;
             }
-            placed.add(b);
+            placed.add(new double[] {cx, cy, textW, textH});
             svg.append("<text x=\"").append(fmt(round(cx))).append("\" y=\"")
-                    .append(fmt(round(cy + size / 3))).append("\" font-size=\"")
-                    .append(fmt(Math.round(size * 10) / 10d)).append("\">").append(parcel.name).append("</text>");
+                    .append(fmt(round(cy + LABEL_SIZE / 3))).append("\" font-size=\"").append(fmt(LABEL_SIZE))
+                    .append("\">").append(parcel.name).append("</text>");
         }
-        svg.append("</g></svg>");
+        svg.append("</g>");
+
+        svg.append("</svg>");
         return svg.toString();
+    }
+
+    /** 中文按 1 个字宽、ASCII 按 0.56 个字宽估标签宽度，用于避让判断。 */
+    private static double labelWidth(String text, double size) {
+        double units = 0;
+        for (int i = 0; i < text.length(); i += 1) {
+            units += text.charAt(i) < 128 ? 0.56d : 1d;
+        }
+        return units * size;
     }
 
     /** 源系统 line_width（编辑器像素）→ 视口线宽：主路 9 与支路 3 分两档。 */
