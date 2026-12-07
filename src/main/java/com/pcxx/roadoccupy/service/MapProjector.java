@@ -29,7 +29,14 @@ public final class MapProjector {
      */
     private static final double VIEW_ASPECT = 1.3d;
     /** 取景四周留白（占厂区外接矩形的比例），把厂区外的一圈道路也带进画面。 */
-    private static final double VIEW_PAD = 0.085d;
+    private static final double VIEW_PAD = 0.03d;
+    /**
+     * 底图整体逆时针旋转角（度，屏幕坐标）。
+     * <p>厂区地块在源系统里是斜着的（路网一族约 26°、另一族约 64°），正北朝上时
+     * 画面里的路全是斜的。转 26° 后路网变成横平竖直，
+     * 「5#电解液储存库南路」这类南北向路段在图上就是竖直的，与容器边框平行。
+     */
+    private static final double ROTATE_DEG = 26d;
     /** 建筑名字号（视口单位）：源系统是青蓝色小字，手机端要再放大一档才看得清。 */
     private static final double LABEL_SIZE = 7.6d;
     /** 1 度纬度约 110540 米；经度按 cos(纬度) 收缩。 */
@@ -108,26 +115,48 @@ public final class MapProjector {
     }
 
     private static class Projector {
-        final double minX;
-        final double maxY;
+        final double centerLng;
+        final double centerLat;
         final double cosLat;
+        /** 逆时针旋转角（屏幕坐标，y 向下）的余弦 / 正弦。 */
+        final double cosRot;
+        final double sinRot;
         /** 每米多少视口单位。 */
         final double scale;
+        /** 旋转后米制坐标系里，视口左上角对应的 (u, v)。 */
+        final double minU;
+        final double minV;
 
-        Projector(double minX, double maxY, double cosLat, double scale) {
-            this.minX = minX;
-            this.maxY = maxY;
+        Projector(double centerLng, double centerLat, double cosLat, double cosRot, double sinRot,
+                double scale, double minU, double minV) {
+            this.centerLng = centerLng;
+            this.centerLat = centerLat;
             this.cosLat = cosLat;
+            this.cosRot = cosRot;
+            this.sinRot = sinRot;
             this.scale = scale;
+            this.minU = minU;
+            this.minV = minV;
         }
 
-        double x(double lng) {
-            return (lng - minX) * cosLat * METERS_PER_LNG * scale;
+        /** 经纬度 → 视口坐标 {x, y}；换算成米后绕厂区中心逆时针转过 ROTATE_DEG。 */
+        double[] view(double lng, double lat) {
+            double[] uv = metersOf(lng, lat, centerLng, centerLat, cosLat, cosRot, sinRot);
+            return new double[] { (uv[0] - minU) * scale, (uv[1] - minV) * scale };
         }
+    }
 
-        double y(double lat) {
-            return (maxY - lat) * METERS_PER_LAT * scale;
-        }
+    /**
+     * 经纬度 → 以厂区中心为原点的米制坐标 {u, v}（v 向下）。
+     * <p>旋转矩阵是屏幕坐标系下的逆时针：u' = u·cos + v·sin，v' = -u·sin + v·cos。
+     * 这样厂区里东西向的那一族道路会转成水平、南北向那族转成竖直，画面「正向」，
+     * 「5#电解液储存库南路」这类南北向路段在图上就是竖直的。
+     */
+    private static double[] metersOf(double lng, double lat, double centerLng, double centerLat,
+            double cosLat, double cosRot, double sinRot) {
+        double u = (lng - centerLng) * cosLat * METERS_PER_LNG;
+        double v = (centerLat - lat) * METERS_PER_LAT;
+        return new double[] { u * cosRot + v * sinRot, -u * sinRot + v * cosRot };
     }
 
     public static Projection project(SourceMapClient.RawMap raw, JsonCodec codec) {
@@ -190,61 +219,58 @@ public final class MapProjector {
         // ---------------- 取景 ----------------
         // 只拿「厂区主体」定取景：区块* 是厂区外的大范围用地（大的有 10 公里见方），
         // 拿它取景会把厂房压成一小团；厂外道路同理，让它们自然被裁在画面外。
-        double minX = Double.MAX_VALUE, maxX = -Double.MAX_VALUE;
-        double minY = Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
-        boolean framed = false;
+        List<double[]> framePts = new ArrayList<>();
         for (Parcel parcel : polygons) {
             if (parcel.name.startsWith("区块")) {
                 continue;
             }
-            for (double[] pt : parcel.projected) {
-                minX = Math.min(minX, pt[0]);
-                maxX = Math.max(maxX, pt[0]);
-                minY = Math.min(minY, pt[1]);
-                maxY = Math.max(maxY, pt[1]);
-                framed = true;
-            }
+            framePts.addAll(parcel.projected);
         }
-        if (!framed) {
+        if (framePts.isEmpty()) {
             for (Parcel parcel : polygons) {
-                for (double[] pt : parcel.projected) {
-                    minX = Math.min(minX, pt[0]);
-                    maxX = Math.max(maxX, pt[0]);
-                    minY = Math.min(minY, pt[1]);
-                    maxY = Math.max(maxY, pt[1]);
-                }
+                framePts.addAll(parcel.projected);
             }
         }
-        if (minX >= maxX || minY >= maxY) {
-            minX = Double.MAX_VALUE;
-            maxX = -Double.MAX_VALUE;
-            minY = Double.MAX_VALUE;
-            maxY = -Double.MAX_VALUE;
+        if (framePts.isEmpty()) {
             for (LineShape line : lines) {
-                for (double[] pt : line.pts) {
-                    minX = Math.min(minX, pt[0]);
-                    maxX = Math.max(maxX, pt[0]);
-                    minY = Math.min(minY, pt[1]);
-                    maxY = Math.max(maxY, pt[1]);
-                }
+                framePts.addAll(line.pts);
             }
         }
-        if (minX >= maxX || minY >= maxY) {
+        if (framePts.isEmpty()) {
             throw new IllegalStateException("源系统地图没有有效坐标");
         }
-        // 外围道路（黄金园路、龙家湖大桥等）也要进画面，否则取景会把它们裁在外面
-        for (MapContextRoads.Road road : MapContextRoads.all()) {
-            for (double[] pt : road.points) {
-                minX = Math.min(minX, pt[0]);
-                maxX = Math.max(maxX, pt[0]);
-                minY = Math.min(minY, pt[1]);
-                maxY = Math.max(maxY, pt[1]);
-            }
+        // 取景以厂区主体为准：旋转后若把外围道路也算进外接矩形，
+        // 厂区会被压到画面的中央一半（转 26° 后它们的包围盒撑得很大）。
+        // 外围道路照常绘制，只是允许被容器边缘裁掉一部分，仍能看到它们进出画面。
+
+        double minLng = Double.MAX_VALUE, maxLng = -Double.MAX_VALUE;
+        double minLat = Double.MAX_VALUE, maxLat = -Double.MAX_VALUE;
+        for (double[] pt : framePts) {
+            minLng = Math.min(minLng, pt[0]);
+            maxLng = Math.max(maxLng, pt[0]);
+            minLat = Math.min(minLat, pt[1]);
+            maxLat = Math.max(maxLat, pt[1]);
         }
-        double cosLat = Math.cos(Math.toRadians((minY + maxY) / 2));
-        // 换算成米后加留白，再按容器宽高比补齐（只扩不裁），渲染时容器里不会留空边
-        double widthM = (maxX - minX) * cosLat * METERS_PER_LNG * (1 + VIEW_PAD * 2);
-        double heightM = (maxY - minY) * METERS_PER_LAT * (1 + VIEW_PAD * 2);
+        double cosLat = Math.cos(Math.toRadians((minLat + maxLat) / 2));
+        double centerLng = (minLng + maxLng) / 2;
+        double centerLat = (minLat + maxLat) / 2;
+
+        // 先换米制、再逆时针转过 ROTATE_DEG，取景按旋转后的外接矩形算，
+        // 这样旋转不会把厂区角落裁掉，画面依旧铺满容器。
+        double cos = Math.cos(Math.toRadians(ROTATE_DEG));
+        double sin = Math.sin(Math.toRadians(ROTATE_DEG));
+        double minU = Double.MAX_VALUE, maxU = -Double.MAX_VALUE;
+        double minV = Double.MAX_VALUE, maxV = -Double.MAX_VALUE;
+        for (double[] pt : framePts) {
+            double[] uv = metersOf(pt[0], pt[1], centerLng, centerLat, cosLat, cos, sin);
+            minU = Math.min(minU, uv[0]);
+            maxU = Math.max(maxU, uv[0]);
+            minV = Math.min(minV, uv[1]);
+            maxV = Math.max(maxV, uv[1]);
+        }
+        // 加留白，再按容器宽高比补齐（只扩不裁），渲染时容器里不会留空边
+        double widthM = (maxU - minU) * (1 + VIEW_PAD * 2);
+        double heightM = (maxV - minV) * (1 + VIEW_PAD * 2);
         if (widthM / heightM < VIEW_ASPECT) {
             widthM = heightM * VIEW_ASPECT;
         } else {
@@ -252,10 +278,10 @@ public final class MapProjector {
         }
         double scale = VIEW_W / widthM;
         int viewH = (int) Math.round(VIEW_W / VIEW_ASPECT);
-        double centerLng = (minX + maxX) / 2;
-        double centerLat = (minY + maxY) / 2;
-        Projector projector = new Projector(centerLng - widthM / 2 / cosLat / METERS_PER_LNG,
-                centerLat + heightM / 2 / METERS_PER_LAT, cosLat, scale);
+        double centerU = (minU + maxU) / 2;
+        double centerV = (minV + maxV) / 2;
+        Projector projector = new Projector(centerLng, centerLat, cosLat, cos, sin, scale,
+                centerU - widthM / 2, centerV - heightM / 2);
 
         // 地块转视口坐标
         for (Parcel parcel : polygons) {
@@ -263,8 +289,9 @@ public final class MapProjector {
         }
         // 点位转视口坐标
         for (SourcePoint point : points) {
-            point.px = round(projector.x(point.lng));
-            point.py = round(projector.y(point.lat));
+            double[] view = projector.view(point.lng, point.lat);
+            point.px = round(view[0]);
+            point.py = round(view[1]);
         }
 
         // ---------------- 路名点位 → 最近路线 ----------------
@@ -379,7 +406,8 @@ public final class MapProjector {
     private static List<double[]> projectPoints(List<double[]> pts, Projector projector) {
         List<double[]> out = new ArrayList<>(pts.size());
         for (double[] pt : pts) {
-            out.add(new double[] {round(projector.x(pt[0])), round(projector.y(pt[1]))});
+            double[] view = projector.view(pt[0], pt[1]);
+            out.add(new double[] { round(view[0]), round(view[1]) });
         }
         return out;
     }
@@ -566,10 +594,13 @@ public final class MapProjector {
             double[] cur = road.points[mid];
             double[] prev = road.points[Math.max(0, mid - 1)];
             double[] next = road.points[Math.min(road.points.length - 1, mid + 1)];
-            double x = projector.x(cur[0]);
-            double y = projector.y(cur[1]);
-            double dx = projector.x(next[0]) - projector.x(prev[0]);
-            double dy = projector.y(next[1]) - projector.y(prev[1]);
+            double[] curView = projector.view(cur[0], cur[1]);
+            double[] prevView = projector.view(prev[0], prev[1]);
+            double[] nextView = projector.view(next[0], next[1]);
+            double x = curView[0];
+            double y = curView[1];
+            double dx = nextView[0] - prevView[0];
+            double dy = nextView[1] - prevView[1];
             double angle = Math.toDegrees(Math.atan2(dy, dx));
             // 保持文字不倒着写：竖排时统一成从下往上读
             if (angle > 90d || angle < -90d) {
@@ -655,8 +686,8 @@ public final class MapProjector {
             if (i > 0) {
                 builder.append(' ');
             }
-            builder.append(fmt(round(projector.x(pts.get(i)[0])))).append(',')
-                    .append(fmt(round(projector.y(pts.get(i)[1]))));
+            double[] view = projector.view(pts.get(i)[0], pts.get(i)[1]);
+            builder.append(fmt(round(view[0]))).append(',').append(fmt(round(view[1])));
         }
         return builder.toString();
     }
