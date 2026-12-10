@@ -24,8 +24,6 @@ type Occupy struct {
 	MinSegmentMeters       int
 	ConflictOverlapMinutes int
 	MaxPhotos              int
-	ExpireScanMillis       int64
-	ExpireScanInitialDelay int64
 }
 
 type Cors struct {
@@ -106,8 +104,6 @@ func Load() (*Config, error) {
 			MinSegmentMeters:       envInt("OCCUPY_MIN_SEGMENT_METERS", 10),
 			ConflictOverlapMinutes: envInt("OCCUPY_CONFLICT_OVERLAP_MINUTES", 30),
 			MaxPhotos:              envInt("OCCUPY_MAX_PHOTOS", 3),
-			ExpireScanMillis:       envInt64("OCCUPY_EXPIRE_SCAN_MILLIS", 60000),
-			ExpireScanInitialDelay: envInt64("OCCUPY_EXPIRE_SCAN_INITIAL_DELAY", 15000),
 		},
 		Cors: Cors{
 			AllowedOrigins: splitList(env("CORS_ALLOWED_ORIGINS",

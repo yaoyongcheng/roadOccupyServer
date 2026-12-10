@@ -27,10 +27,11 @@ func (r Role) Label() string {
 	return string(r)
 }
 
-// AppStatus 申请单状态机：
-// DRAFT -> PENDING（待片区经理）-> SITE_PENDING（待场保部）-> APPROVED -> EXPIRED；
-// PENDING -> DRAFT（撤回）；PENDING / SITE_PENDING -> REJECTED（驳回）；
-// REJECTED -> PENDING（修改后重提）；APPROVED -> REJECTED（管理员取消占道）。
+// AppStatus 申请单状态机（只有五种状态，不再有「已完成」之类的派生状态）：
+// DRAFT -> PENDING（待片区经理）-> SITE_PENDING（待场保部）-> APPROVED（终态）；
+// PENDING -> DRAFT（撤回）；PENDING / SITE_PENDING / APPROVED -> REJECTED（驳回 / 取消占道）；
+// REJECTED -> PENDING（修改后重提）。
+// 占道时段结束后单据**仍停在 APPROVED**，是否过时看时段，不看状态。
 type AppStatus string
 
 const (
@@ -39,21 +40,23 @@ const (
 	StatusSitePending AppStatus = "SITE_PENDING"
 	StatusApproved    AppStatus = "APPROVED"
 	StatusRejected    AppStatus = "REJECTED"
-	StatusExpired     AppStatus = "EXPIRED"
 )
 
 func (s AppStatus) Label() string {
 	switch s {
 	case StatusDraft:
 		return "草稿"
-	case StatusPending, StatusSitePending:
+	case StatusPending:
+		// 已提交，等片区经理审批
 		return "待审批"
+	case StatusSitePending:
+		// 片区经理已通过，等场保部终审
+		return "预审批"
 	case StatusApproved:
-		return "已通过"
+		// 场保部已通过，最终结论
+		return "已审批"
 	case StatusRejected:
 		return "已驳回"
-	case StatusExpired:
-		return "已完成"
 	}
 	return string(s)
 }
@@ -62,8 +65,10 @@ func (s AppStatus) IsOpen() bool {
 	return s == StatusPending || s == StatusSitePending || s == StatusApproved
 }
 
+// AppStatuses 全部合法状态，也是列表「全部」Tab 的默认白名单：
+// 保证「全部」= 五个状态之和，库中即便混入历史脏值也不会被统计进来。
 func AppStatuses() []AppStatus {
-	return []AppStatus{StatusDraft, StatusPending, StatusSitePending, StatusApproved, StatusRejected, StatusExpired}
+	return []AppStatus{StatusDraft, StatusPending, StatusSitePending, StatusApproved, StatusRejected}
 }
 
 type OccupyType string

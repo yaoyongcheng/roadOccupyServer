@@ -204,7 +204,7 @@ func (s *ApplicationService) Conflicts(ctx context.Context, id int64, user *core
 	return hits, err
 }
 
-// WorkbenchSummary 工作台指标：待审批、冲突申请、今日/明日已通过。
+// WorkbenchSummary 工作台指标：待审批、冲突申请、今日/明日已审批。
 func (s *ApplicationService) WorkbenchSummary(ctx context.Context, user *core.Principal) (core.WorkbenchSummaryVO, error) {
 	var vo core.WorkbenchSummaryVO
 	err := s.store.Read(ctx, func(ex data.Ex) error {
@@ -223,7 +223,7 @@ func (s *ApplicationService) WorkbenchSummary(ctx context.Context, user *core.Pr
 		if err != nil {
 			return err
 		}
-		// 劳务端改为申请当天，这里统计当天已通过的单据（JSON 字段名保持不变）
+		// 劳务端改为申请当天，这里统计当天已审批的单据（JSON 字段名保持不变）
 		approvedTomorrow, err := data.CountApplicationsByDateAndStatus(ctx, ex, today, core.StatusApproved)
 		if err != nil {
 			return err
@@ -511,7 +511,7 @@ func (s *ApplicationService) ManagerEdit(ctx context.Context, id int64, req *App
 	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
 		if app.Status != core.StatusPending && app.Status != core.StatusSitePending &&
 			app.Status != core.StatusApproved {
-			return core.State("只有待审批或已通过的申请可以编辑")
+			return core.State("只有待审批或已审批的申请可以编辑")
 		}
 		if err := s.validate(ctx, req, user); err != nil {
 			return err
@@ -528,11 +528,11 @@ func (s *ApplicationService) ManagerEdit(ctx context.Context, id int64, req *App
 	}, true, conflictsIfOpen)
 }
 
-// Cancel 取消占道（待审批或已通过 -> 已驳回，动作记 CANCEL）。
+// Cancel 取消占道（待审批或已审批 -> 已驳回，动作记 CANCEL）。
 func (s *ApplicationService) Cancel(ctx context.Context, id int64, user *core.Principal) (core.ApplicationDetailVO, error) {
 	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
 		if !app.Status.IsOpen() {
-			return core.State("只有待审批或已通过的占道可以取消")
+			return core.State("只有待审批或已审批的占道可以取消")
 		}
 		app.Status = core.StatusRejected
 		app.UpdatedAt = core.Timestamp{Time: now}
@@ -542,7 +542,7 @@ func (s *ApplicationService) Cancel(ctx context.Context, id int64, user *core.Pr
 	}, false, conflictsNone)
 }
 
-// CreateByManager 管理员在地图上现场补录：直接生成已通过单据。
+// CreateByManager 管理员在地图上现场补录：直接生成已审批单据。
 func (s *ApplicationService) CreateByManager(ctx context.Context, req *ApplicationSaveRequest,
 	user *core.Principal) (core.ApplicationDetailVO, error) {
 	if err := s.validate(ctx, req, user); err != nil {
@@ -645,42 +645,7 @@ func (s *ApplicationService) ResolveKeepFirst(ctx context.Context, req *ResolveC
 	return resolved, err
 }
 
-/* -------------------------------- 定时任务 -------------------------------- */
-
-// ExpireFinished 已通过且占道时段结束的单据置为已完成（幂等）。
-func (s *ApplicationService) ExpireFinished(ctx context.Context) (int, error) {
-	expired := 0
-	err := s.store.Write(ctx, func(ex data.Ex) error {
-		today := core.DateOf(time.Now())
-		candidates, err := data.FindApplicationsByStatusAndDateLTE(ctx, ex, core.StatusApproved, today)
-		if err != nil {
-			return err
-		}
-		now := time.Now()
-		for _, app := range candidates {
-			// 跨日单据的结束时刻落在结束日期上，用 SlotEnd 统一处理。
-			end := app.SlotEnd()
-			if end.IsZero() || now.Before(end) {
-				continue
-			}
-			base := len(app.History)
-			app.Status = core.StatusExpired
-			app.UpdatedAt = core.Timestamp{Time: now}
-			app.History = append(app.History, core.ApplicationHistory{
-				ApplicationID: app.ID,
-				Action:        "占道结束，已完成",
-				OperatorName:  "系统",
-				OccurredAt:    now,
-			})
-			if err := s.saveApp(ctx, ex, app, base, false); err != nil {
-				return err
-			}
-			expired++
-		}
-		return nil
-	})
-	return expired, err
-}
+/* -------------------------------- 查询辅助 -------------------------------- */
 
 // RoadTextOf 供投诉服务复用的路段文本（含占道类型）。
 func (s *ApplicationService) RoadTextOf(ctx context.Context, app *core.Application) (string, error) {
@@ -720,7 +685,7 @@ type conflictMode int
 const (
 	// conflictsNone 不返回冲突（撤回 / 审批 / 驳回 / 修改后通过 / 取消）。
 	conflictsNone conflictMode = iota
-	// conflictsIfOpen 仅在单据仍处于待审批 / 已通过时返回冲突。
+	// conflictsIfOpen 仅在单据仍处于待审批 / 已审批时返回冲突。
 	conflictsIfOpen
 	// conflictsAlways 无条件返回冲突（提交后必然处于待审批）。
 	conflictsAlways

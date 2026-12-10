@@ -30,7 +30,7 @@ const endOfDay = "24:00"
 都要能看到别人正在占的路，否则劳务端看到的是一张空图（列表接口对劳务
 默认只返回自己的单据，这也是不能复用 /applications 的原因）。
 
-只取「已通过」的单据（liveStatuses）：场保审批（APPROVED）是最后一道关，
+只取「已审批」的单据（liveStatuses）：场保审批（APPROVED）是最后一道关，
 待片区经理（PENDING）、待场保部（SITE_PENDING）都还没定，不能当占道事实
 摆到地图上 —— 现场按图施工，未终审的单据一旦亮起来就可能占错路。
 注意这里不能用 OpenStatuses()：那个集合是给冲突判定用的（未终审也要查重），
@@ -135,7 +135,7 @@ func livePointsOf(app *core.Application, names map[string]string, now time.Time)
 				ApplicantUnit: app.ApplicantUnit,
 				UnitShort:     app.UnitShort,
 				Status:        string(app.Status),
-				StatusLabel:   liveStatusLabel(app.Status),
+				StatusLabel:   app.Status.Label(),
 			})
 			continue
 		}
@@ -179,7 +179,7 @@ func livePointsOf(app *core.Application, names map[string]string, now time.Time)
 				ApplicantUnit: app.ApplicantUnit,
 				UnitShort:     app.UnitShort,
 				Status:        string(app.Status),
-				StatusLabel:   liveStatusLabel(app.Status),
+				StatusLabel:   app.Status.Label(),
 			})
 		}
 	}
@@ -272,15 +272,6 @@ func instantOn(date core.Date, hm string) time.Time {
 // OpenStatuses 不同，别互相替换）。
 func liveStatuses() []core.AppStatus {
 	return []core.AppStatus{core.StatusApproved}
-}
-
-// liveStatusLabel 目前候选池只有 APPROVED，标签恒为「已通过」；
-// 若以后放宽状态，这里要跟着补文案。
-func liveStatusLabel(status core.AppStatus) string {
-	if status == core.StatusPending || status == core.StatusSitePending {
-		return "待审批"
-	}
-	return "已通过"
 }
 
 func roadName(names map[string]string, featureID string) string {

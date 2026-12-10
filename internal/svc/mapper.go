@@ -325,16 +325,14 @@ func statusSentence(app *core.Application) string {
 	case core.StatusPending:
 		return "待审批，等待片区经理审批"
 	case core.StatusSitePending:
-		return "待审批，片区经理已审批，等待场保部审批"
+		return "预审批，片区经理已通过，等待场保部审批"
 	case core.StatusApproved:
 		if app.AdjustNote != nil && *app.AdjustNote != "" {
-			return "已通过。场保部已调整本单，请按调整说明落实现场"
+			return "已审批。场保部已调整本单，请按调整说明落实现场"
 		}
-		return "已通过，请按安全措施落实现场"
+		return "已审批，请按安全措施落实现场"
 	case core.StatusRejected:
 		return "已驳回，可修改后重新提交"
-	case core.StatusExpired:
-		return "占道已结束，本单已完成"
 	default:
 		return "草稿未提交"
 	}

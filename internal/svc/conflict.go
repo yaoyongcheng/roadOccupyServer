@@ -10,7 +10,7 @@ import (
 )
 
 // ConflictService 冲突引擎（与 Java 侧 ConflictService 一致）：
-// 同一日期 + 占用道路有交集 + 时间重叠 ≥ 30 分钟，且两张单均为待审批/已通过，即判冲突；
+// 同一日期 + 占用道路有交集 + 时间重叠 ≥ 30 分钟，且两张单均为待审批/已审批，即判冲突；
 // 双方在该路段均为全幅 → 严重，其余 → 一般。冲突不阻断提交，留给协调会处理。
 type ConflictService struct {
 	store      *data.Store
@@ -22,7 +22,7 @@ func NewConflictService(store *data.Store, roads *RoadCatalog, cfg *config.Confi
 	return &ConflictService{store: store, roads: roads, properties: cfg}
 }
 
-// OpenStatuses 参与冲突判定的状态：待片区经理、待场保部、已通过。
+// OpenStatuses 参与冲突判定的状态：待片区经理、待场保部、已审批。
 func OpenStatuses() []core.AppStatus {
 	return []core.AppStatus{core.StatusPending, core.StatusSitePending, core.StatusApproved}
 }

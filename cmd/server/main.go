@@ -62,10 +62,6 @@ func main() {
 		Store:       store,
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go runExpiryJob(ctx, applications, cfg)
-
 	server := &http.Server{
 		Addr:              ":" + strconv.Itoa(cfg.ServerPort),
 		Handler:           app.Handler(),
@@ -95,46 +91,5 @@ func main() {
 		log.Printf("优雅停机失败：%v", err)
 	} else {
 		log.Printf("服务已停止")
-	}
-}
-
-// runExpiryJob 定时把已结束的占道置为「已完成」，保证状态与现场一致。
-func runExpiryJob(ctx context.Context, applications *svc.ApplicationService, cfg *config.Config) {
-	delay := time.Duration(cfg.Occupy.ExpireScanInitialDelay) * time.Millisecond
-	interval := time.Duration(cfg.Occupy.ExpireScanMillis) * time.Millisecond
-	if interval <= 0 {
-		interval = time.Minute
-	}
-	select {
-	case <-ctx.Done():
-		return
-	case <-time.After(delay):
-	}
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		runExpiryOnce(ctx, applications)
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
-}
-
-func runExpiryOnce(ctx context.Context, applications *svc.ApplicationService) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			log.Printf("占道到期扫描失败：%v", recovered)
-		}
-	}()
-	expired, err := applications.ExpireFinished(ctx)
-	if err != nil {
-		log.Printf("占道到期扫描失败：%v", err)
-		return
-	}
-	if expired > 0 {
-		log.Printf("占道到期自动完成 %d 张", expired)
 	}
 }

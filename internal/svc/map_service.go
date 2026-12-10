@@ -164,10 +164,8 @@ func (s *MapService) Overview(ctx context.Context, date *core.Date, startTime, e
 				vehicles = append(vehicles, vehicle.VehicleType)
 			}
 			occupyType, _ := app.TypeOn(road.FeatureID)
-			statusLabel := "已通过"
-			if app.Status == core.StatusPending || app.Status == core.StatusSitePending {
-				statusLabel = "待审批"
-			}
+			// 状态文案统一走 core.AppStatus.Label()，避免这里再写一套
+			statusLabel := app.Status.Label()
 			appVOs = append(appVOs, core.RoadApplicationVO{
 				ID:            app.ID,
 				Code:          app.Code,

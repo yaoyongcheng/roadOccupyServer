@@ -94,7 +94,7 @@ func (s *MeetingService) Confirm(ctx context.Context, date *core.Date, force boo
 				return err
 			}
 			return core.NewErrorDetails(core.CodeConflictExists,
-				"还有 "+itoa(len(groupVOs))+" 处冲突，确认后剩余待审批将全部置为已通过", groupVOs)
+				"还有 "+itoa(len(groupVOs))+" 处冲突，确认后剩余待审批将全部置为已审批", groupVOs)
 		}
 		pending, err := data.FindApplicationsByDateAndStatus(ctx, ex, target, core.StatusPending)
 		if err != nil {

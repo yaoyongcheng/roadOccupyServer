@@ -36,9 +36,15 @@ func buildAppWhere(filter AppFilter) (string, []any) {
 		clauses = append(clauses, "a.owner_id = ?")
 		args = append(args, *filter.OwnerID)
 	}
-	if len(filter.Statuses) > 0 {
-		placeholders := make([]string, 0, len(filter.Statuses))
-		for _, status := range filter.Statuses {
+	// 未指定状态时（列表「全部」Tab）把条件收敛到合法枚举内：
+	// 「全部」的条数必须恰好等于五个状态分别查询之和，历史脏值不能混进来。
+	statuses := filter.Statuses
+	if len(statuses) == 0 {
+		statuses = core.AppStatuses()
+	}
+	if len(statuses) > 0 {
+		placeholders := make([]string, 0, len(statuses))
+		for _, status := range statuses {
 			placeholders = append(placeholders, "?")
 			args = append(args, string(status))
 		}
@@ -258,31 +264,6 @@ func FindApplicationsByDateAndStatuses(ctx context.Context, ex Ex, date core.Dat
 
 func FindApplicationsByDateAndStatus(ctx context.Context, ex Ex, date core.Date, status core.AppStatus) ([]*core.Application, error) {
 	return FindApplicationsByDateAndStatuses(ctx, ex, date, []core.AppStatus{status})
-}
-
-func FindApplicationsByStatusAndDateLTE(ctx context.Context, ex Ex, status core.AppStatus, date core.Date) ([]*core.Application, error) {
-	query := "select " + applicationColumns +
-		" from occupy_application a where a.status = ? and a.apply_date <= ?"
-	rows, err := ex.QueryContext(ctx, query, string(status), string(date))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	apps := make([]*core.Application, 0, 16)
-	for rows.Next() {
-		app, err := scanApplication(rows)
-		if err != nil {
-			return nil, err
-		}
-		apps = append(apps, app)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := loadChildren(ctx, ex, apps); err != nil {
-		return nil, err
-	}
-	return apps, nil
 }
 
 func FindApplicationByID(ctx context.Context, ex Ex, id int64) (*core.Application, error) {

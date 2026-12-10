@@ -930,7 +930,7 @@ func parseStatuses(values []string) ([]core.AppStatus, error) {
 			status := core.AppStatus(trimmed)
 			switch status {
 			case core.StatusDraft, core.StatusPending, core.StatusSitePending, core.StatusApproved,
-				core.StatusRejected, core.StatusExpired:
+				core.StatusRejected:
 				statuses = append(statuses, status)
 			default:
 				return nil, core.Invalid("请求参数格式不正确")

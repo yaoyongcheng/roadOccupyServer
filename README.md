@@ -215,6 +215,9 @@ export INTEGRATION_ENC_KEY='<外部凭据加密密钥>'
 | `V4__widen_photo_url.sql` | 投诉照片 URL 字段加宽 |
 | `V5__external_credential.sql` | 外部系统凭据表 |
 | `V6__map_snapshot.sql` | 地图快照（快照 / 要素 / 预览图） |
+| `V7__cross_day_and_vehicle_stops.sql` | 跨日时段（结束日期）+ 车辆下沉到路段 |
+| `V8__two_level_approval.sql` | 片区经理 + 场保部两级审批 |
+| `V9__five_status_only.sql` | 状态收敛为五种：历史 `EXPIRED` 并回 `APPROVED` |
 
 **重置数据**：
 
@@ -303,9 +306,9 @@ curl -s -X POST "$BASE/api/meetings/$(date -d tomorrow +%F)/confirm" \
 3. `allowHalf=false` 的 5 条道路（`hNw`/`hNm`/`hNe`/`hSw`/`hSe`）**只能全幅**。
 4. **冲突**：同日 + 路段有交集 + 时间重叠 ≥30 分钟 + 双方 `PENDING/APPROVED`；双方均全幅为「严重」，否则「一般」。
 5. 冲突**不阻断提交**，只在详情提示、管理端列表标红置顶，最终由协调会裁决。
-6. 状态机：`DRAFT → PENDING → APPROVED → EXPIRED`；`PENDING → DRAFT`（撤回）、`→ REJECTED`（驳回）；`REJECTED → PENDING`（重提）；`APPROVED → REJECTED`（取消，`action=CANCEL`）。
+6. 状态机（只有五种）：`DRAFT → PENDING → SITE_PENDING → APPROVED`；`PENDING → DRAFT`（撤回）、`→ REJECTED`（驳回）；`REJECTED → PENDING`（重提）；`PENDING|SITE_PENDING|APPROVED → REJECTED`（取消，`action=CANCEL`）。列表「全部」= 五种状态之和。
 7. 单号 `ZD-yyyyMMdd-001`，按日流水、行级锁取号，重复导入数据也不会重号。
-8. 已通过且时段结束的单据，由定时任务（60s）自动置为 `EXPIRED`（已完成）。
+8. 占道时段结束后单据仍为 `APPROVED`，不再派生「已完成」状态；是否过时由前端按 `apply_date + start_time/end_time` 判断。
 
 ---
 

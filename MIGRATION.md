@@ -172,10 +172,10 @@ Go 侧只认环境变量，名字、默认值、校验规则与 `application.yml
 HTTP 状态码映射与 Java `HttpStatus` 一致；业务异常优先于框架异常，校验失败带 `FIELD` 级明细。
 
 ### 5.4 状态机
-`DRAFT → PENDING → APPROVED / REJECTED`，`APPROVED|PENDING → REJECTED`（取消占道，动作记 `CANCEL`）。
+`DRAFT → PENDING → SITE_PENDING → APPROVED / REJECTED`，`PENDING|SITE_PENDING|APPROVED → REJECTED`（取消占道，动作记 `CANCEL`）。共五种状态，无 `EXPIRED`。
 - 仅 `DRAFT/REJECTED` 可提交、可编辑；仅 `PENDING` 可撤回；仅 `PENDING` 可审批。
 - 每次流转写 `application_history`，`changes` 为 11 个字段的中文差异文案（JSON 数组）。
-- 定时任务：`APPROVED` 且占道时段已结束 → `EXPIRED`（已完成），每 60s 扫描一次（首轮延迟 15s）。
+- 不再有到期定时任务：占道时段结束不改变状态，`APPROVED` 是终态（V9 已把历史 `EXPIRED` 并回 `APPROVED`）。
 
 ### 5.5 冲突引擎
 判定条件：**同申请日期 + 同路段（featureId）+ 时段重叠 ≥ 30 分钟 + 双方均为 `PENDING/APPROVED`**。
