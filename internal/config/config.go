@@ -100,9 +100,9 @@ func Load() (*Config, error) {
 		},
 		Occupy: Occupy{
 			Deadline:               env("OCCUPY_DEADLINE", "15:30"),
-			ApplyDaysAhead:         envInt("OCCUPY_APPLY_DAYS_AHEAD", 1),
-			MaxSegments:            envInt("OCCUPY_MAX_SEGMENTS", 3),
-			MaxSubmitSegments:      envInt("OCCUPY_MAX_SUBMIT_SEGMENTS", 1),
+			ApplyDaysAhead:         envInt("OCCUPY_APPLY_DAYS_AHEAD", 0),
+			MaxSegments:            envInt("OCCUPY_MAX_SEGMENTS", 8),
+			MaxSubmitSegments:      envInt("OCCUPY_MAX_SUBMIT_SEGMENTS", 8),
 			MinSegmentMeters:       envInt("OCCUPY_MIN_SEGMENT_METERS", 10),
 			ConflictOverlapMinutes: envInt("OCCUPY_CONFLICT_OVERLAP_MINUTES", 30),
 			MaxPhotos:              envInt("OCCUPY_MAX_PHOTOS", 3),

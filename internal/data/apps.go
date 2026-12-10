@@ -11,8 +11,10 @@ import (
 )
 
 const applicationColumns = `a.id, a.code, a.owner_id, a.applicant_unit, a.unit_short, a.contact, a.phone,
-	a.reason, a.purpose, a.apply_date, a.start_time, a.end_time, a.default_occupy, a.status, a.source,
-	a.remark, a.submitted_at, a.approver_id, a.approver_name, a.approver_dept, a.approved_at,
+	a.reason, a.purpose, a.apply_date, a.apply_end_date, a.start_time, a.end_time, a.default_occupy, a.status, a.source,
+	a.remark, a.submitted_at,
+	a.area_approver_id, a.area_approver_name, a.area_approver_dept, a.area_approved_at, a.area_opinion, a.area_action,
+	a.approver_id, a.approver_name, a.approver_dept, a.approved_at,
 	a.approval_opinion, a.approval_action, a.adjust_note, a.created_at, a.updated_at`
 
 type AppFilter struct {
@@ -93,24 +95,39 @@ func orderBy(sort string) string {
 
 func scanApplication(row interface{ Scan(...any) error }) (*core.Application, error) {
 	var app core.Application
-	var applyDate sql.NullTime
+	var applyDate, applyEndDate sql.NullTime
 	var defaultOccupy, status, source string
 	var remark, approverName, approverDept, approvalOpinion, approvalAction, adjustNote sql.NullString
-	var approverID sql.NullInt64
-	var submittedAt, approvedAt sql.NullTime
+	var areaApproverName, areaApproverDept, areaOpinion, areaAction sql.NullString
+	var approverID, areaApproverID sql.NullInt64
+	var submittedAt, approvedAt, areaApprovedAt sql.NullTime
 	err := row.Scan(&app.ID, &app.Code, &app.OwnerID, &app.ApplicantUnit, &app.UnitShort, &app.Contact,
-		&app.Phone, &app.Reason, &app.Purpose, &applyDate, &app.StartTime, &app.EndTime, &defaultOccupy,
-		&status, &source, &remark, &submittedAt, &approverID, &approverName, &approverDept, &approvedAt,
-		&approvalOpinion, &approvalAction, &adjustNote, &app.CreatedAt, &app.UpdatedAt)
+		&app.Phone, &app.Reason, &app.Purpose, &applyDate, &applyEndDate, &app.StartTime, &app.EndTime,
+		&defaultOccupy, &status, &source, &remark, &submittedAt,
+		&areaApproverID, &areaApproverName, &areaApproverDept, &areaApprovedAt, &areaOpinion, &areaAction,
+		&approverID, &approverName, &approverDept, &approvedAt, &approvalOpinion, &approvalAction, &adjustNote,
+		&app.CreatedAt, &app.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
 	app.ApplyDate = dateOf(applyDate)
+	if end := dateOf(applyEndDate); !end.IsZero() {
+		app.ApplyEndDate = &end
+	}
 	app.DefaultOccupy = core.OccupyType(defaultOccupy)
 	app.Status = core.AppStatus(status)
 	app.Source = core.OccupySource(source)
 	app.Remark = strPtr(remark)
 	app.SubmittedAt = stampOf(submittedAt)
+	app.AreaApproverID = int64Ptr(areaApproverID)
+	app.AreaApproverName = strPtr(areaApproverName)
+	app.AreaApproverDept = strPtr(areaApproverDept)
+	app.AreaApprovedAt = stampOf(areaApprovedAt)
+	app.AreaOpinion = strPtr(areaOpinion)
+	if areaAction.Valid && areaAction.String != "" {
+		action := core.ApprovalAction(areaAction.String)
+		app.AreaAction = &action
+	}
 	app.ApproverID = int64Ptr(approverID)
 	app.ApproverName = strPtr(approverName)
 	app.ApproverDept = strPtr(approverDept)
@@ -212,8 +229,11 @@ func FindApplicationsByDateAndStatuses(ctx context.Context, ex Ex, date core.Dat
 		placeholders = append(placeholders, "?")
 		args = append(args, string(status))
 	}
-	query := "select " + applicationColumns + " from occupy_application a where a.apply_date = ? and a.status in (" +
+	// 跨日单据（申请日期在昨天、结束日期在今天）也要进候选池，否则隔天冲突判不出来。
+	query := "select " + applicationColumns +
+		" from occupy_application a where (a.apply_date = ? or a.apply_end_date = ?) and a.status in (" +
 		strings.Join(placeholders, ", ") + ")"
+	args = append([]any{string(date), string(date)}, args[1:]...)
 	rows, err := ex.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -379,7 +399,8 @@ func loadSegments(ctx context.Context, ex Ex, ids []any, placeholders string, by
 
 func loadVehicles(ctx context.Context, ex Ex, ids []any, placeholders string, byID map[int64]*core.Application) error {
 	rows, err := ex.QueryContext(ctx,
-		`select id, application_id, vehicle_type, quantity, note, sort_no
+		`select id, application_id, segment_id, vehicle_type, quantity, start_time, end_time, occupy_type, at_m,
+		        note, sort_no
 		 from occupy_vehicle where application_id in (`+placeholders+`) order by application_id, sort_no, id`, ids...)
 	if err != nil {
 		return err
@@ -387,10 +408,23 @@ func loadVehicles(ctx context.Context, ex Ex, ids []any, placeholders string, by
 	defer rows.Close()
 	for rows.Next() {
 		var vehicle core.ApplicationVehicle
-		var note sql.NullString
-		if err := rows.Scan(&vehicle.ID, &vehicle.ApplicationID, &vehicle.VehicleType, &vehicle.Quantity,
-			&note, &vehicle.SortNo); err != nil {
+		var segmentID sql.NullInt64
+		var startTime, endTime, occupyType, note sql.NullString
+		var atM sql.NullInt64
+		if err := rows.Scan(&vehicle.ID, &vehicle.ApplicationID, &segmentID, &vehicle.VehicleType, &vehicle.Quantity,
+			&startTime, &endTime, &occupyType, &atM, &note, &vehicle.SortNo); err != nil {
 			return err
+		}
+		vehicle.SegmentID = int64Ptr(segmentID)
+		vehicle.StartTime = strPtr(startTime)
+		vehicle.EndTime = strPtr(endTime)
+		if occupyType.Valid && occupyType.String != "" {
+			value := core.OccupyType(occupyType.String)
+			vehicle.OccupyType = &value
+		}
+		if atM.Valid {
+			value := int(atM.Int64)
+			vehicle.AtM = &value
 		}
 		vehicle.Note = strPtr(note)
 		if app, ok := byID[vehicle.ApplicationID]; ok {
@@ -455,16 +489,19 @@ func loadHistory(ctx context.Context, ex Ex, ids []any, placeholders string, byI
 func InsertApplication(ctx context.Context, ex Ex, app *core.Application) (int64, error) {
 	res, err := ex.ExecContext(ctx,
 		`insert into occupy_application (code, owner_id, applicant_unit, unit_short, contact, phone, reason, purpose,
-			apply_date, start_time, end_time, default_occupy, status, source, remark, submitted_at,
+			apply_date, apply_end_date, start_time, end_time, default_occupy, status, source, remark, submitted_at,
+			area_approver_id, area_approver_name, area_approver_dept, area_approved_at, area_opinion, area_action,
 			approver_id, approver_name, approver_dept, approved_at, approval_opinion, approval_action,
 			adjust_note, created_at, updated_at)
-		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		app.Code, app.OwnerID, app.ApplicantUnit, app.UnitShort, app.Contact, app.Phone, app.Reason, app.Purpose,
-		string(app.ApplyDate), app.StartTime, app.EndTime, string(app.DefaultOccupy), string(app.Status),
-		string(app.Source), nullableString(app.Remark), nullableStamp(app.SubmittedAt), nullableID(app.ApproverID),
-		nullableString(app.ApproverName), nullableString(app.ApproverDept), nullableStamp(app.ApprovedAt),
-		nullableString(app.ApprovalOpinion), nullableAction(app.ApprovalAction), nullableString(app.AdjustNote),
-		stampValue(app.CreatedAt), stampValue(app.UpdatedAt))
+		string(app.ApplyDate), nullableDate(app.ApplyEndDate), app.StartTime, app.EndTime, string(app.DefaultOccupy),
+		string(app.Status), string(app.Source), nullableString(app.Remark), nullableStamp(app.SubmittedAt),
+		nullableID(app.AreaApproverID), nullableString(app.AreaApproverName), nullableString(app.AreaApproverDept),
+		nullableStamp(app.AreaApprovedAt), nullableString(app.AreaOpinion), nullableAction(app.AreaAction),
+		nullableID(app.ApproverID), nullableString(app.ApproverName), nullableString(app.ApproverDept),
+		nullableStamp(app.ApprovedAt), nullableString(app.ApprovalOpinion), nullableAction(app.ApprovalAction),
+		nullableString(app.AdjustNote), stampValue(app.CreatedAt), stampValue(app.UpdatedAt))
 	if err != nil {
 		return 0, err
 	}
@@ -474,16 +511,21 @@ func InsertApplication(ctx context.Context, ex Ex, app *core.Application) (int64
 func UpdateApplication(ctx context.Context, ex Ex, app *core.Application) error {
 	_, err := ex.ExecContext(ctx,
 		`update occupy_application set applicant_unit = ?, unit_short = ?, contact = ?, phone = ?, reason = ?,
-			purpose = ?, apply_date = ?, start_time = ?, end_time = ?, default_occupy = ?, status = ?, source = ?,
-			remark = ?, submitted_at = ?, approver_id = ?, approver_name = ?, approver_dept = ?, approved_at = ?,
-			approval_opinion = ?, approval_action = ?, adjust_note = ?, updated_at = ?
+			purpose = ?, apply_date = ?, apply_end_date = ?, start_time = ?, end_time = ?, default_occupy = ?,
+			status = ?, source = ?, remark = ?, submitted_at = ?,
+			area_approver_id = ?, area_approver_name = ?, area_approver_dept = ?, area_approved_at = ?,
+			area_opinion = ?, area_action = ?,
+			approver_id = ?, approver_name = ?, approver_dept = ?, approved_at = ?, approval_opinion = ?,
+			approval_action = ?, adjust_note = ?, updated_at = ?
 		 where id = ?`,
 		app.ApplicantUnit, app.UnitShort, app.Contact, app.Phone, app.Reason, app.Purpose, string(app.ApplyDate),
-		app.StartTime, app.EndTime, string(app.DefaultOccupy), string(app.Status), string(app.Source),
-		nullableString(app.Remark), nullableStamp(app.SubmittedAt), nullableID(app.ApproverID),
-		nullableString(app.ApproverName), nullableString(app.ApproverDept), nullableStamp(app.ApprovedAt),
-		nullableString(app.ApprovalOpinion), nullableAction(app.ApprovalAction), nullableString(app.AdjustNote),
-		stampValue(app.UpdatedAt), app.ID)
+		nullableDate(app.ApplyEndDate), app.StartTime, app.EndTime, string(app.DefaultOccupy), string(app.Status),
+		string(app.Source), nullableString(app.Remark), nullableStamp(app.SubmittedAt),
+		nullableID(app.AreaApproverID), nullableString(app.AreaApproverName), nullableString(app.AreaApproverDept),
+		nullableStamp(app.AreaApprovedAt), nullableString(app.AreaOpinion), nullableAction(app.AreaAction),
+		nullableID(app.ApproverID), nullableString(app.ApproverName), nullableString(app.ApproverDept),
+		nullableStamp(app.ApprovedAt), nullableString(app.ApprovalOpinion), nullableAction(app.ApprovalAction),
+		nullableString(app.AdjustNote), stampValue(app.UpdatedAt), app.ID)
 	return err
 }
 
@@ -494,18 +536,24 @@ func ReplaceSegments(ctx context.Context, ex Ex, appID int64, segments []core.Ap
 	if len(segments) == 0 {
 		return nil
 	}
-	var builder strings.Builder
-	builder.WriteString(`insert into occupy_segment (application_id, feature_id, range_mode, start_m, end_m, occupy_type, sort_no) values `)
-	args := make([]any, 0, len(segments)*7)
-	for i, seg := range segments {
-		if i > 0 {
-			builder.WriteString(", ")
+	// 逐行插入并回填自增 id：车辆要按 segment_id 挂到路段上，需要先拿到每段的 id。
+	for i := range segments {
+		seg := &segments[i]
+		res, err := ex.ExecContext(ctx,
+			`insert into occupy_segment (application_id, feature_id, range_mode, start_m, end_m, occupy_type, sort_no)
+			 values (?, ?, ?, ?, ?, ?, ?)`,
+			appID, seg.FeatureID, string(seg.RangeMode), seg.StartM, seg.EndM, string(seg.OccupyType), seg.SortNo)
+		if err != nil {
+			return err
 		}
-		builder.WriteString("(?, ?, ?, ?, ?, ?, ?)")
-		args = append(args, appID, seg.FeatureID, string(seg.RangeMode), seg.StartM, seg.EndM, string(seg.OccupyType), seg.SortNo)
+		id, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		seg.ID = id
+		seg.ApplicationID = appID
 	}
-	_, err := ex.ExecContext(ctx, builder.String(), args...)
-	return err
+	return nil
 }
 
 func ReplaceVehicles(ctx context.Context, ex Ex, appID int64, vehicles []core.ApplicationVehicle) error {
@@ -516,14 +564,18 @@ func ReplaceVehicles(ctx context.Context, ex Ex, appID int64, vehicles []core.Ap
 		return nil
 	}
 	var builder strings.Builder
-	builder.WriteString(`insert into occupy_vehicle (application_id, vehicle_type, quantity, note, sort_no) values `)
-	args := make([]any, 0, len(vehicles)*5)
+	builder.WriteString(`insert into occupy_vehicle (application_id, segment_id, vehicle_type, quantity,
+		start_time, end_time, occupy_type, at_m, note, sort_no) values `)
+	args := make([]any, 0, len(vehicles)*10)
 	for i, vehicle := range vehicles {
 		if i > 0 {
 			builder.WriteString(", ")
 		}
-		builder.WriteString("(?, ?, ?, ?, ?)")
-		args = append(args, appID, vehicle.VehicleType, vehicle.Quantity, nullableString(vehicle.Note), vehicle.SortNo)
+		builder.WriteString("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+		args = append(args, appID, nullableID(vehicle.SegmentID), vehicle.VehicleType, vehicle.Quantity,
+			nullableString(vehicle.StartTime), nullableString(vehicle.EndTime),
+			nullableOccupyType(vehicle.OccupyType), nullableInt(vehicle.AtM),
+			nullableString(vehicle.Note), vehicle.SortNo)
 	}
 	_, err := ex.ExecContext(ctx, builder.String(), args...)
 	return err

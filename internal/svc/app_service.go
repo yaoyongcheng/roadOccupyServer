@@ -36,10 +36,53 @@ func NewApplicationService(store *data.Store, roads *RoadCatalog, sequence *Sequ
 
 /* ---------------------------------- 查询 ---------------------------------- */
 
-// List 申请列表：劳务只看本人，管理员看全部。
+// canAccessApplication 单据归属访问规则：劳务分包人员只能访问自己的单据，
+// 参与审批的角色（片区经理 / 场保部）可以访问全部。列表过滤（resolveListOwner）
+// 与详情/冲突读取共用这一口径，避免出现「列表看得到、点进去 403」的割裂。
+func canAccessApplication(user *core.Principal, ownerID int64) bool {
+	return user.IsApprover() || ownerID == user.ID
+}
+
+// resolveListOwner 决定列表的归属过滤条件：
+//   - 返回 nil：不按账号过滤；
+//   - 返回非 nil：只返回 owner_id = 该值的单据。
+//
+// 当前策略：只对劳务分包人员（LABOR）收口到本人，审批角色（片区经理 / 场保部）不过滤。
+// 管理端页面即使误传 scope=MINE，也仍然返回全部，避免审批人只看到自己建的单。
+// 若以后要给管理员加「只看自己」，需要另开 scope 值，而不是复用 MINE。
+//   - 劳务：空/MINE = 本人；ALL 越权 403；
+//   - 审批角色：空/MINE/ALL = 全部（scope 取值仍校验，非法值照常 400）。
+func resolveListOwner(user *core.Principal, scope string) (*int64, error) {
+	if user == nil {
+		return nil, core.NewError(core.CodeUnauthorized)
+	}
+	normalized := strings.ToUpper(strings.TrimSpace(scope))
+	if normalized != "" && normalized != "MINE" && normalized != "ALL" {
+		return nil, core.Invalid("scope 只能是 MINE / ALL")
+	}
+	// 审批角色暂不做归属收口：任何 scope 都看全部
+	if user.IsApprover() {
+		return nil, nil
+	}
+	if normalized == "ALL" {
+		return nil, core.Forbidden("无权查看他人的申请")
+	}
+	owner := user.ID
+	return &owner, nil
+}
+
+// List 申请列表。
+//
+// 归属范围由 scope 显式决定（见 resolveListOwner），并且与状态、关键字、日期
+// 等条件落在同一条 WHERE 上：分页、搜索、筛选、刷新都只在这批数据里进行，
+// 任何一页都不会越界。
 func (s *ApplicationService) List(ctx context.Context, user *core.Principal, statuses []core.AppStatus,
 	keyword, occupyType string, date *core.Date, dateScope string, page, size int,
-	sortName string) (core.PageResult[core.ApplicationSummaryVO], error) {
+	sortName, scope string) (core.PageResult[core.ApplicationSummaryVO], error) {
+	ownerID, err := resolveListOwner(user, scope)
+	if err != nil {
+		return core.PageResult[core.ApplicationSummaryVO]{}, err
+	}
 	effectiveDate, err := s.resolveDate(date, dateScope)
 	if err != nil {
 		return core.PageResult[core.ApplicationSummaryVO]{}, err
@@ -59,9 +102,9 @@ func (s *ApplicationService) List(ctx context.Context, user *core.Principal, sta
 		Page:           page,
 		Size:           size,
 	}
-	if !user.IsManager() {
-		owner := user.ID
-		filter.OwnerID = &owner
+	// 归属条件与状态/关键字/日期条件同一条 WHERE，分页只在这批数据里翻页
+	if ownerID != nil {
+		filter.OwnerID = ownerID
 	}
 
 	var apps []*core.Application
@@ -82,8 +125,9 @@ func (s *ApplicationService) List(ctx context.Context, user *core.Principal, sta
 		return core.PageResult[core.ApplicationSummaryVO]{}, err
 	}
 
-	// 待审批列表：冲突单据优先，其次按开始时间
-	if user.IsManager() && len(statuses) == 1 && statuses[0] == core.StatusPending {
+	// 待审批列表：冲突单据优先，其次按开始时间（片区经理 / 场保部两级都适用）
+	if user.IsApprover() && len(statuses) == 1 &&
+		(statuses[0] == core.StatusPending || statuses[0] == core.StatusSitePending) {
 		sort.SliceStable(items, func(i, j int) bool {
 			if items[i].Conflict != items[j].Conflict {
 				return items[i].Conflict
@@ -107,14 +151,20 @@ func (s *ApplicationService) List(ctx context.Context, user *core.Principal, sta
 }
 
 // Detail 申请详情。
-func (s *ApplicationService) Detail(ctx context.Context, id int64, user *core.Principal) (core.ApplicationDetailVO, error) {
+// Detail 申请详情。
+//
+// 归属校验与列表口径一致：只对劳务分包人员收口（只能打开自己的单据），
+// 项目管理人员暂不收口——列表能看到全部，详情也必须能打开，
+// 否则会出现「列表有、点进去 403」的割裂。
+// mineOnly 参数保留给劳务端页面显式传参，管理员传了也不生效。
+func (s *ApplicationService) Detail(ctx context.Context, id int64, user *core.Principal, mineOnly bool) (core.ApplicationDetailVO, error) {
 	var vo core.ApplicationDetailVO
 	err := s.store.Read(ctx, func(ex data.Ex) error {
 		app, _, err := s.loadApp(ctx, ex, id)
 		if err != nil {
 			return err
 		}
-		if !user.IsManager() && app.OwnerID != user.ID {
+		if !canAccessApplication(user, app.OwnerID) {
 			return core.Forbidden("无权查看他人的申请")
 		}
 		complaints, err := s.loadComplaints(ctx, ex, app.ID)
@@ -122,7 +172,7 @@ func (s *ApplicationService) Detail(ctx context.Context, id int64, user *core.Pr
 			return err
 		}
 		hits := make([]core.ConflictHitVO, 0)
-		if user.IsManager() && app.Status.IsOpen() {
+		if user.IsApprover() && app.Status.IsOpen() {
 			hits, err = s.hitsOf(ctx, ex, app)
 			if err != nil {
 				return err
@@ -142,7 +192,7 @@ func (s *ApplicationService) Conflicts(ctx context.Context, id int64, user *core
 		if err != nil {
 			return err
 		}
-		if !user.IsManager() && app.OwnerID != user.ID {
+		if !canAccessApplication(user, app.OwnerID) {
 			return core.Forbidden("无权查看他人的申请")
 		}
 		if !app.Status.IsOpen() {
@@ -158,7 +208,13 @@ func (s *ApplicationService) Conflicts(ctx context.Context, id int64, user *core
 func (s *ApplicationService) WorkbenchSummary(ctx context.Context, user *core.Principal) (core.WorkbenchSummaryVO, error) {
 	var vo core.WorkbenchSummaryVO
 	err := s.store.Read(ctx, func(ex data.Ex) error {
-		pending, err := data.CountApplicationsByStatus(ctx, ex, core.StatusPending)
+		// 待审批数按「当前账号要处理的那一级」统计：
+		// 片区经理看 PENDING，场保部看 SITE_PENDING。
+		pendingStatus := core.StatusPending
+		if user.IsManager() {
+			pendingStatus = core.StatusSitePending
+		}
+		pending, err := data.CountApplicationsByStatus(ctx, ex, pendingStatus)
 		if err != nil {
 			return err
 		}
@@ -167,14 +223,14 @@ func (s *ApplicationService) WorkbenchSummary(ctx context.Context, user *core.Pr
 		if err != nil {
 			return err
 		}
-		tomorrow := core.DateOf(time.Now().AddDate(0, 0, 1))
-		approvedTomorrow, err := data.CountApplicationsByDateAndStatus(ctx, ex, tomorrow, core.StatusApproved)
+		// 劳务端改为申请当天，这里统计当天已通过的单据（JSON 字段名保持不变）
+		approvedTomorrow, err := data.CountApplicationsByDateAndStatus(ctx, ex, today, core.StatusApproved)
 		if err != nil {
 			return err
 		}
 
-		filter := data.AppFilter{Statuses: []core.AppStatus{core.StatusPending}}
-		if !user.IsManager() {
+		filter := data.AppFilter{Statuses: []core.AppStatus{core.StatusPending, core.StatusSitePending}}
+		if !user.IsApprover() {
 			owner := user.ID
 			filter.OwnerID = &owner
 		}
@@ -226,10 +282,10 @@ func (s *ApplicationService) Create(ctx context.Context, req *ApplicationSaveReq
 			return err
 		}
 		app := &core.Application{
-			Code:    code,
-			OwnerID: user.ID,
-			Source:  core.SourceLabor,
-			Status:  core.StatusDraft,
+			Code:     code,
+			OwnerID:  user.ID,
+			Source:   core.SourceLabor,
+			Status:   core.StatusDraft,
 			Segments: make([]core.ApplicationSegment, 0),
 			Vehicles: make([]core.ApplicationVehicle, 0),
 			Safety:   make([]core.ApplicationSafety, 0),
@@ -368,39 +424,51 @@ func (s *ApplicationService) Withdraw(ctx context.Context, id int64, user *core.
 
 /* ---------------------------------- 审批 ---------------------------------- */
 
-// Approve 审批通过。
+// Approve 审批通过：片区经理通过后转场保部，场保部通过后单据生效。
 func (s *ApplicationService) Approve(ctx context.Context, id int64, opinion string,
 	user *core.Principal) (core.ApplicationDetailVO, error) {
 	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
-		if err := requirePending(app); err != nil {
+		target, err := approveStage(app, user)
+		if err != nil {
 			return err
 		}
-		app.Status = core.StatusApproved
+		app.Status = target
 		app.UpdatedAt = core.Timestamp{Time: now}
 		text := "同意"
 		if isBlank(opinion) == false {
 			text = strings.TrimSpace(opinion)
 		}
+		if user.IsAreaManager() {
+			fillAreaApproval(app, user, now, core.ActionApprove, text)
+			app.History = append(app.History, historyEntry("片区经理通过", user, nil, now))
+			return nil
+		}
 		fillApproval(app, user, now, core.ActionApprove, text, nil)
-		app.History = append(app.History, historyEntry("审批通过", user, nil, now))
+		app.History = append(app.History, historyEntry("场保部通过", user, nil, now))
 		return nil
 	}, false, conflictsNone)
 }
 
-// Reject 驳回（必须填写意见）。
+// Reject 驳回（必须填写意见）：哪一级驳回就记在哪一级，流程直接结束。
 func (s *ApplicationService) Reject(ctx context.Context, id int64, opinion string,
 	user *core.Principal) (core.ApplicationDetailVO, error) {
 	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
-		if err := requirePending(app); err != nil {
+		if _, err := approveStage(app, user); err != nil {
 			return err
 		}
 		if isBlank(opinion) {
 			return core.Invalid("驳回必须填写意见")
 		}
+		text := strings.TrimSpace(opinion)
 		app.Status = core.StatusRejected
 		app.UpdatedAt = core.Timestamp{Time: now}
-		fillApproval(app, user, now, core.ActionReject, strings.TrimSpace(opinion), nil)
-		app.History = append(app.History, historyEntry("驳回", user, nil, now))
+		if user.IsAreaManager() {
+			fillAreaApproval(app, user, now, core.ActionReject, text)
+			app.History = append(app.History, historyEntry("片区经理驳回", user, nil, now))
+			return nil
+		}
+		fillApproval(app, user, now, core.ActionReject, text, nil)
+		app.History = append(app.History, historyEntry("场保部驳回", user, nil, now))
 		return nil
 	}, false, conflictsNone)
 }
@@ -413,8 +481,11 @@ func (s *ApplicationService) ApproveWithEdit(ctx context.Context, id int64, req 
 		return core.ApplicationDetailVO{}, core.Invalid("修改后通过必须填写调整说明")
 	}
 	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
-		if err := requirePending(app); err != nil {
-			return err
+		if !user.IsManager() {
+			return core.Forbidden("只有场保部可以修改后通过")
+		}
+		if app.Status != core.StatusSitePending {
+			return core.State("只有待场保部审批的申请可以修改后通过")
 		}
 		if err := s.validate(ctx, &req.ApplicationSaveRequest, user); err != nil {
 			return err
@@ -438,7 +509,8 @@ func (s *ApplicationService) ApproveWithEdit(ctx context.Context, id int64, req 
 func (s *ApplicationService) ManagerEdit(ctx context.Context, id int64, req *ApplicationSaveRequest,
 	user *core.Principal) (core.ApplicationDetailVO, error) {
 	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
-		if app.Status != core.StatusPending && app.Status != core.StatusApproved {
+		if app.Status != core.StatusPending && app.Status != core.StatusSitePending &&
+			app.Status != core.StatusApproved {
 			return core.State("只有待审批或已通过的申请可以编辑")
 		}
 		if err := s.validate(ctx, req, user); err != nil {
@@ -488,10 +560,10 @@ func (s *ApplicationService) CreateByManager(ctx context.Context, req *Applicati
 			return err
 		}
 		app := &core.Application{
-			Code:    code,
-			OwnerID: user.ID,
-			Source:  core.SourceManager,
-			Status:  core.StatusApproved,
+			Code:     code,
+			OwnerID:  user.ID,
+			Source:   core.SourceManager,
+			Status:   core.StatusApproved,
 			Segments: make([]core.ApplicationSegment, 0),
 			Vehicles: make([]core.ApplicationVehicle, 0),
 			Safety:   make([]core.ApplicationSafety, 0),
@@ -552,7 +624,7 @@ func (s *ApplicationService) ResolveKeepFirst(ctx context.Context, req *ResolveC
 		for index, app := range apps {
 			base := len(app.History)
 			if index == 0 {
-				if app.Status == core.StatusPending {
+				if app.Status == core.StatusPending || app.Status == core.StatusSitePending {
 					app.Status = core.StatusApproved
 					fillApproval(app, user, now, core.ActionApprove, "协调会保留原单", nil)
 					app.History = append(app.History, historyEntry("协调会通过原单", user, nil, now))
@@ -586,8 +658,9 @@ func (s *ApplicationService) ExpireFinished(ctx context.Context) (int, error) {
 		}
 		now := time.Now()
 		for _, app := range candidates {
-			end := core.EndDateTime(app.ApplyDate, app.EndTime)
-			if now.Before(end) {
+			// 跨日单据的结束时刻落在结束日期上，用 SlotEnd 统一处理。
+			end := app.SlotEnd()
+			if end.IsZero() || now.Before(end) {
 				continue
 			}
 			base := len(app.History)
@@ -738,6 +811,23 @@ func (s *ApplicationService) replaceChildren(ctx context.Context, ex data.Ex, ap
 	if err := data.ReplaceSegments(ctx, ex, app.ID, app.Segments); err != nil {
 		return err
 	}
+	// ReplaceSegments 会把自增 id 回填到 app.Segments，这里按 featureId 把车辆挂到对应路段上。
+	segmentIDs := make(map[string]int64, len(app.Segments))
+	for _, segment := range app.Segments {
+		if segment.ID != 0 {
+			segmentIDs[segment.FeatureID] = segment.ID
+		}
+	}
+	for index := range app.Vehicles {
+		vehicle := &app.Vehicles[index]
+		if vehicle.SegmentID != nil || vehicle.FeatureID == "" {
+			continue
+		}
+		if id, ok := segmentIDs[vehicle.FeatureID]; ok {
+			value := id
+			vehicle.SegmentID = &value
+		}
+	}
 	if err := data.ReplaceVehicles(ctx, ex, app.ID, app.Vehicles); err != nil {
 		return err
 	}
@@ -766,11 +856,25 @@ func (s *ApplicationService) hitsOf(ctx context.Context, ex data.Ex, app *core.A
 	if !app.Status.IsOpen() {
 		return []core.ConflictHitVO{}, nil
 	}
-	pool, err := data.FindApplicationsByDateAndStatuses(ctx, ex, app.ApplyDate, OpenStatuses())
+	pool, err := s.poolForApp(ctx, ex, app)
 	if err != nil {
 		return nil, err
 	}
 	return s.conflict.HitsIn(ctx, app, pool)
+}
+
+// poolForApp 单张单据的冲突候选池：跨日单据把覆盖到的每一天的池子合并起来。
+func (s *ApplicationService) poolForApp(ctx context.Context, ex data.Ex, app *core.Application) ([]*core.Application, error) {
+	dates := slotDates(app)
+	groups := make([][]*core.Application, 0, len(dates))
+	for _, date := range dates {
+		pool, err := data.FindApplicationsByDateAndStatuses(ctx, ex, date, OpenStatuses())
+		if err != nil {
+			return nil, err
+		}
+		groups = append(groups, pool)
+	}
+	return mergePools(groups...), nil
 }
 
 func (s *ApplicationService) loadComplaints(ctx context.Context, ex data.Ex, appID int64) ([]core.ComplaintVO, error) {
@@ -788,18 +892,20 @@ func (s *ApplicationService) loadComplaints(ctx context.Context, ex data.Ex, app
 func (s *ApplicationService) loadPools(ctx context.Context, ex data.Ex, apps []*core.Application) (map[core.Date][]*core.Application, error) {
 	pools := make(map[core.Date][]*core.Application)
 	for _, app := range apps {
-		date := app.ApplyDate
-		if date.IsZero() {
-			continue
+		// 跨日单据会用到次日池子，这里把覆盖到的每一天都预先装载好
+		for _, date := range slotDates(app) {
+			if date.IsZero() {
+				continue
+			}
+			if _, ok := pools[date]; ok {
+				continue
+			}
+			pool, err := data.FindApplicationsByDateAndStatuses(ctx, ex, date, OpenStatuses())
+			if err != nil {
+				return nil, err
+			}
+			pools[date] = pool
 		}
-		if _, ok := pools[date]; ok {
-			continue
-		}
-		pool, err := data.FindApplicationsByDateAndStatuses(ctx, ex, date, OpenStatuses())
-		if err != nil {
-			return nil, err
-		}
-		pools[date] = pool
 	}
 	return pools, nil
 }
@@ -810,7 +916,7 @@ func (s *ApplicationService) toSummaries(ctx context.Context, user *core.Princip
 		return items, nil
 	}
 	var pools map[core.Date][]*core.Application
-	if user.IsManager() {
+	if user.IsApprover() {
 		err := s.store.Read(ctx, func(ex data.Ex) error {
 			loaded, err := s.loadPools(ctx, ex, apps)
 			pools = loaded
@@ -823,8 +929,14 @@ func (s *ApplicationService) toSummaries(ctx context.Context, user *core.Princip
 	for _, app := range apps {
 		conflict := false
 		var severity *string
-		if user.IsManager() && app.Status.IsOpen() && pools != nil {
-			hits, err := s.conflict.HitsIn(ctx, app, pools[app.ApplyDate])
+		if user.IsApprover() && app.Status.IsOpen() && pools != nil {
+			groups := make([][]*core.Application, 0, 2)
+			for _, date := range slotDates(app) {
+				if pool, ok := pools[date]; ok {
+					groups = append(groups, pool)
+				}
+			}
+			hits, err := s.conflict.HitsIn(ctx, app, mergePools(groups...))
 			if err != nil {
 				return nil, err
 			}
@@ -852,28 +964,99 @@ func (s *ApplicationService) validate(ctx context.Context, req *ApplicationSaveR
 	if _, err := parseOccupyType(req.DefaultOccupy); err != nil {
 		return err
 	}
-	if core.ToMinutes(req.EndTime) <= core.ToMinutes(req.StartTime) {
-		return core.Invalid("结束时间必须晚于开始时间")
-	}
 	applyDate, err := core.ParseDate(req.ApplyDate)
 	if err != nil {
 		return core.Invalid("申请日期格式不正确，应为 yyyy-MM-dd")
 	}
-	if string(applyDate) < string(core.DateOf(time.Now())) {
-		return core.Invalid("申请日期不能早于今天")
+	// 申请周期校验与前端 shiftDateIssue 同口径：18:00 前「昨天的周期」仍在可申请范围内
+	// （结束日 16:00 关闭），18:00 之后只能从今天起选；未来日期不做上限，沿用既有宽松策略。
+	if issue := shiftDateIssue(applyDate, time.Now()); issue != "" {
+		return core.Invalid(issue)
 	}
-	maxSegments := s.properties.Occupy.MaxSegments
-	if len(req.Segments) > maxSegments {
-		return core.Invalid("一条申请最多 " + itoa(maxSegments) + " 段")
+	// 时段校验：跨日单据（applyEndDate 非空）必须是次日结束；
+	// 同日单据沿用原来的「结束时间必须晚于开始时间」。
+	endDate := strings.TrimSpace(req.ApplyEndDate)
+	if endDate != "" {
+		parsedEnd, err := core.ParseDate(endDate)
+		if err != nil {
+			return core.Invalid("结束日期格式不正确，应为 yyyy-MM-dd")
+		}
+		if parsedEnd != nextDate(applyDate) {
+			return core.Invalid("跨日占道的结束日期只能是申请日期的次日")
+		}
+		if core.ToMinutes(req.EndTime) <= 0 {
+			return core.Invalid("请填写结束时间")
+		}
+	} else if core.ToMinutes(req.EndTime) <= core.ToMinutes(req.StartTime) {
+		return core.Invalid("结束时间必须晚于开始时间")
+	}
+	slotStart := slotInstant(string(applyDate), req.StartTime)
+	slotEnd := slotInstant(string(applyDate), req.EndTime)
+	if endDate != "" {
+		slotEnd = slotInstant(endDate, req.EndTime)
+	}
+	if !slotEnd.After(slotStart) {
+		return core.Invalid("结束时间必须晚于开始时间")
 	}
 	for index := range req.Segments {
 		if err := s.validateSegment(ctx, &req.Segments[index]); err != nil {
 			return err
 		}
 	}
+	// 路段索引：车辆要校验所属路段、里程与半占限制。
+	segmentRoads := make(map[string]*core.Road, len(req.Segments))
+	for index := range req.Segments {
+		road, err := s.roads.Get(ctx, req.Segments[index].FeatureID)
+		if err != nil {
+			return err
+		}
+		segmentRoads[req.Segments[index].FeatureID] = road
+	}
 	for _, vehicle := range req.Vehicles {
-		if !isBlank(vehicle.Type) && !core.IsValidVehicleType(strings.TrimSpace(vehicle.Type)) {
+		if isBlank(vehicle.Type) {
+			continue
+		}
+		if !core.IsValidVehicleType(strings.TrimSpace(vehicle.Type)) {
 			return core.Invalid("车辆类型不在可选范围内：" + vehicle.Type)
+		}
+		featureID := strings.TrimSpace(vehicle.FeatureID)
+		var road *core.Road
+		if featureID != "" {
+			found, ok := segmentRoads[featureID]
+			if !ok {
+				return core.Invalid("车辆所属路段不在本单的占道路段内")
+			}
+			road = found
+		}
+		occupyText := strings.TrimSpace(vehicle.OccupyType)
+		if occupyText != "" {
+			occupyType, err := parseOccupyType(occupyText)
+			if err != nil {
+				return err
+			}
+			if occupyType == core.OccupyHalf && road != nil && !road.AllowHalf {
+				return core.Invalid(road.Name + " 不允许半占，只能全占")
+			}
+		}
+		if atM := vehicle.AtValue(); atM != nil && road != nil {
+			if *atM < 0 || *atM > int(road.LengthM) {
+				return core.Invalid("车辆点位超出 " + road.Name + " 的里程范围")
+			}
+		}
+		startTime := strings.TrimSpace(vehicle.StartTime)
+		endTime := strings.TrimSpace(vehicle.EndTime)
+		if startTime != "" || endTime != "" {
+			if startTime == "" || endTime == "" {
+				return core.Invalid("车辆占道时段需要同时填写开始与结束时间")
+			}
+			startInstant := vehicleInstant(string(applyDate), endDate, req.StartTime, startTime, false)
+			endInstant := vehicleInstant(string(applyDate), endDate, req.StartTime, endTime, true)
+			if !endInstant.After(startInstant) {
+				return core.Invalid("车辆占道结束时间要晚于开始时间")
+			}
+			if startInstant.Before(slotStart) || endInstant.After(slotEnd) {
+				return core.Invalid("车辆占道时段超出申请时段")
+			}
 		}
 	}
 	for _, measure := range req.Safety {
@@ -891,17 +1074,11 @@ func (s *ApplicationService) validate(ctx context.Context, req *ApplicationSaveR
 	if req.Submit && !hasSafety {
 		return core.Invalid("请选择安全措施")
 	}
-	if user.IsManager() {
+	if user.IsApprover() {
 		return nil
 	}
-	// 劳务端规则：只能申请次日；提交时一次只能选一段
-	expected := core.DateOf(time.Now().AddDate(0, 0, s.properties.Occupy.ApplyDaysAhead))
-	if applyDate != expected {
-		return core.Invalid("劳务端仅可申请次日（" + string(expected) + "）的占道")
-	}
-	if req.Submit && len(req.Segments) > s.properties.Occupy.MaxSubmitSegments {
-		return core.Invalid("一次只能选择一段路")
-	}
+	// 劳务端规则：申请周期按 shiftDateIssue 放行（含 16:00 前可申请的昨日周期），
+	// 未来日期不限；申请的道路段数不做上限限制。
 	return nil
 }
 
@@ -939,11 +1116,10 @@ func (s *ApplicationService) validateEntityForSubmit(ctx context.Context, app *c
 	if len(app.Safety) == 0 {
 		return core.Invalid("请选择安全措施")
 	}
-	if core.ToMinutes(app.EndTime) <= core.ToMinutes(app.StartTime) {
-		return core.Invalid("结束时间必须晚于开始时间")
-	}
-	if len(app.Segments) > s.properties.Occupy.MaxSubmitSegments {
-		return core.Invalid("一次只能选择一段路")
+	if app.ApplyEndDate == nil || app.ApplyEndDate.IsZero() {
+		if core.ToMinutes(app.EndTime) <= core.ToMinutes(app.StartTime) {
+			return core.Invalid("结束时间必须晚于开始时间")
+		}
 	}
 	minMeters := s.properties.Occupy.MinSegmentMeters
 	for _, segment := range app.Segments {
@@ -980,6 +1156,14 @@ func (s *ApplicationService) applyFields(ctx context.Context, app *core.Applicat
 	app.Reason = strings.TrimSpace(req.Reason)
 	app.Purpose = req.Purpose
 	app.ApplyDate = applyDate
+	app.ApplyEndDate = nil
+	if endDate := strings.TrimSpace(req.ApplyEndDate); endDate != "" {
+		parsed, err := core.ParseDate(endDate)
+		if err != nil {
+			return core.Invalid("结束日期格式不正确，应为 yyyy-MM-dd")
+		}
+		app.ApplyEndDate = &parsed
+	}
 	app.StartTime = req.StartTime
 	app.EndTime = req.EndTime
 	app.DefaultOccupy = defaultOccupy
@@ -1029,10 +1213,32 @@ func (s *ApplicationService) applyFields(ctx context.Context, app *core.Applicat
 			note = strings.TrimSpace(*vehicleRequest.Note)
 			notePtr = &note
 		}
+		// 车辆按路段录入时带上所属路段、自己的时段、占道方式与地图点位；
+		// 这些字段全空就是旧的申请级车辆，行为与以前一致。
+		var startTime, endTime *string
+		if value := strings.TrimSpace(vehicleRequest.StartTime); value != "" {
+			startTime = &value
+		}
+		if value := strings.TrimSpace(vehicleRequest.EndTime); value != "" {
+			endTime = &value
+		}
+		var occupyTypePtr *core.OccupyType
+		if value := strings.TrimSpace(vehicleRequest.OccupyType); value != "" {
+			parsed, err := parseOccupyType(value)
+			if err != nil {
+				return err
+			}
+			occupyTypePtr = &parsed
+		}
 		app.Vehicles = append(app.Vehicles, core.ApplicationVehicle{
 			ApplicationID: app.ID,
+			FeatureID:     strings.TrimSpace(vehicleRequest.FeatureID),
 			VehicleType:   strings.TrimSpace(vehicleRequest.Type),
 			Quantity:      vehicleRequest.CountValue(),
+			StartTime:     startTime,
+			EndTime:       endTime,
+			OccupyType:    occupyTypePtr,
+			AtM:           vehicleRequest.AtValue(),
 			Note:          notePtr,
 			SortNo:        vehicleIndex,
 		})
@@ -1079,7 +1285,7 @@ func (s *ApplicationService) diff(ctx context.Context, app *core.Application,
 	add("联系电话", app.Phone, strings.TrimSpace(req.Phone))
 	add("作业内容", app.Reason, strings.TrimSpace(req.Reason))
 	add("用途", app.Purpose, req.Purpose)
-	add("时段", app.StartTime+"–"+app.EndTime, req.StartTime+"–"+req.EndTime)
+	add("时段", slotTextOf(app), requestSlotText(req))
 
 	storedSegments, err := s.storedSegmentText(ctx, app.Segments)
 	if err != nil {
@@ -1210,14 +1416,35 @@ func (s *ApplicationService) resolveDate(date *core.Date, dateScope string) (*co
 	return nil, core.Invalid("dateScope 只能是 TODAY / TOMORROW / YESTERDAY / ALL")
 }
 
-func requirePending(app *core.Application) error {
-	if app.Status != core.StatusPending {
-		return core.State("只有待审批的申请可以审批")
+// approveStage 校验当前账号能否在这一级审批，并返回审批后的目标状态。
+// 片区经理：PENDING -> SITE_PENDING；场保部：SITE_PENDING -> APPROVED。
+// 场保部不得越过片区经理直接通过（存量 PENDING 单据同样先等片区经理）。
+func approveStage(app *core.Application, user *core.Principal) (core.AppStatus, error) {
+	if user.IsAreaManager() {
+		if app.Status != core.StatusPending {
+			return "", core.State("当前不是片区经理审批环节")
+		}
+		return core.StatusSitePending, nil
 	}
-	return nil
+	if user.IsManager() {
+		if app.Status == core.StatusPending {
+			return "", core.Forbidden("需先由片区经理审批")
+		}
+		if app.Status != core.StatusSitePending {
+			return "", core.State("只有待审批的申请可以审批")
+		}
+		return core.StatusApproved, nil
+	}
+	return "", core.Forbidden("无权审批")
 }
 
 func clearApproval(app *core.Application) {
+	app.AreaApproverID = nil
+	app.AreaApproverName = nil
+	app.AreaApproverDept = nil
+	app.AreaApprovedAt = nil
+	app.AreaOpinion = nil
+	app.AreaAction = nil
 	app.ApproverID = nil
 	app.ApproverName = nil
 	app.ApproverDept = nil
@@ -1225,6 +1452,20 @@ func clearApproval(app *core.Application) {
 	app.ApprovalOpinion = nil
 	app.ApprovalAction = nil
 	app.AdjustNote = nil
+}
+
+// fillAreaApproval 记录片区经理这一级的审批结果。
+func fillAreaApproval(app *core.Application, user *core.Principal, now time.Time, action core.ApprovalAction,
+	opinion string) {
+	approverID := user.ID
+	approverName := user.Name
+	approverDept := user.Unit
+	app.AreaApproverID = &approverID
+	app.AreaApproverName = &approverName
+	app.AreaApproverDept = &approverDept
+	app.AreaApprovedAt = core.Stamp(now)
+	app.AreaAction = &action
+	app.AreaOpinion = &opinion
 }
 
 func fillApproval(app *core.Application, user *core.Principal, now time.Time, action core.ApprovalAction,

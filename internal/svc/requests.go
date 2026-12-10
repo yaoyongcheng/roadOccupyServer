@@ -33,10 +33,27 @@ func (s SegmentRequest) EndValue() int {
 }
 
 // VehicleRequest.Count 对应 Java 的 `int count = 1`：缺省按 1 处理。
+//
+// 设计稿把车辆挂在路段下（每车自带占道方式、时段、地图点位），因此这里多了
+// featureId / startTime / endTime / occupyType / atM 五个可选字段；
+// 全部缺省时等价于旧的「申请级车辆」。
 type VehicleRequest struct {
-	Type  string   `json:"type"`
-	Count *FlexInt `json:"count"`
-	Note  *string  `json:"note"`
+	Type       string   `json:"type"`
+	Count      *FlexInt `json:"count"`
+	Note       *string  `json:"note"`
+	FeatureID  string   `json:"featureId"`
+	StartTime  string   `json:"startTime"`
+	EndTime    string   `json:"endTime"`
+	OccupyType string   `json:"occupyType"`
+	AtM        *FlexInt `json:"atM"`
+}
+
+func (v VehicleRequest) AtValue() *int {
+	if v.AtM == nil {
+		return nil
+	}
+	value := int(*v.AtM)
+	return &value
 }
 
 func (v VehicleRequest) CountValue() int {
@@ -56,6 +73,8 @@ type ApplicationSaveRequest struct {
 	Reason        string           `json:"reason"`
 	Purpose       string           `json:"purpose"`
 	ApplyDate     string           `json:"applyDate"`
+	// ApplyEndDate 跨日时段的结束日期；不传表示当日单据。
+	ApplyEndDate string           `json:"applyEndDate"`
 	StartTime     string           `json:"startTime"`
 	EndTime       string           `json:"endTime"`
 	DefaultOccupy string           `json:"defaultOccupy"`
@@ -192,9 +211,6 @@ func ValidateApplicationSave(req *ApplicationSaveRequest) []FieldError {
 
 	if len(req.Segments) == 0 {
 		errors = append(errors, FieldError{Field: "segments", Message: "请至少选择一段道路"})
-	}
-	if len(req.Segments) > 3 {
-		errors = append(errors, FieldError{Field: "segments", Message: "一条申请最多 3 段"})
 	}
 	for index, segment := range req.Segments {
 		prefix := "segments[" + itoa(index) + "]."

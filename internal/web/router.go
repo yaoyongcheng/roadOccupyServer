@@ -68,8 +68,10 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("POST /api/applications/{id}/withdraw", requireRole(core.RoleLabor, a.withdrawApplication))
 	mux.HandleFunc("GET /api/applications/{id}/conflicts", a.applicationConflicts)
 	mux.HandleFunc("POST /api/applications/{id}/complaints", requireRole(core.RoleLabor, a.createComplaint))
-	mux.HandleFunc("POST /api/applications/{id}/approve", requireRole(core.RoleManager, a.approveApplication))
-	mux.HandleFunc("POST /api/applications/{id}/reject", requireRole(core.RoleManager, a.rejectApplication))
+	mux.HandleFunc("POST /api/applications/{id}/approve",
+		requireAnyRole(core.RoleAreaManager, core.RoleManager)(a.approveApplication))
+	mux.HandleFunc("POST /api/applications/{id}/reject",
+		requireAnyRole(core.RoleAreaManager, core.RoleManager)(a.rejectApplication))
 	mux.HandleFunc("POST /api/applications/{id}/approve-with-edit",
 		requireRole(core.RoleManager, a.approveWithEdit))
 	mux.HandleFunc("PUT /api/applications/{id}/manager-edit", requireRole(core.RoleManager, a.managerEdit))
@@ -81,7 +83,8 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("POST /api/complaints/{id}/reply", requireRole(core.RoleManager, a.replyComplaint))
 
 	/* ------------------------------- 工作台 / 冲突 / 协调会 ------------------------------- */
-	mux.HandleFunc("GET /api/workbench/summary", requireRole(core.RoleManager, a.workbenchSummary))
+	mux.HandleFunc("GET /api/workbench/summary",
+		requireAnyRole(core.RoleAreaManager, core.RoleManager)(a.workbenchSummary))
 	mux.HandleFunc("GET /api/conflicts", requireRole(core.RoleManager, a.conflictGroups))
 	mux.HandleFunc("GET /api/conflicts/{featureId}", requireRole(core.RoleManager, a.conflictGroup))
 	mux.HandleFunc("POST /api/conflicts/resolve", requireRole(core.RoleManager, a.resolveConflicts))
@@ -91,6 +94,7 @@ func (a *App) Handler() http.Handler {
 	/* ------------------------------- 地图 ------------------------------- */
 	mux.HandleFunc("GET /api/map/site", a.mapSite)
 	mux.HandleFunc("GET /api/map/overview", a.mapOverview)
+	mux.HandleFunc("GET /api/map/live", a.mapLive)
 	mux.HandleFunc("GET /api/map/snapshot", a.mapSnapshot)
 	mux.HandleFunc("GET /api/map/snapshot/history", requireRole(core.RoleManager, a.mapSnapshotHistory))
 	mux.HandleFunc("GET /api/map/picture", a.mapPicture)
@@ -326,7 +330,7 @@ func (a *App) listApplications(w http.ResponseWriter, r *http.Request) {
 	}
 	handle(w, r, func() (any, error) {
 		return a.Apps.List(r.Context(), principal, statuses, query.Get("keyword"), query.Get("occupyType"),
-			date, dateScope, page, size, sortName)
+			date, dateScope, page, size, sortName, query.Get("scope"))
 	})
 }
 
@@ -378,7 +382,9 @@ func (a *App) applicationDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	handle(w, r, func() (any, error) {
-		return a.Apps.Detail(r.Context(), id, principal)
+		// scope=MINE：劳务端强制只看自己的单据，管理员同样受限
+		onlyMine := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("scope")), "MINE")
+		return a.Apps.Detail(r.Context(), id, principal, onlyMine)
 	})
 }
 
@@ -759,6 +765,17 @@ func (a *App) mapOverview(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// mapLive 实时地图：此刻正在占道的点位与路段着色。
+// 只要登录即可查看（不做 owner 收口）：现场任何账号都要能看到别人正在占的路。
+func (a *App) mapLive(w http.ResponseWriter, r *http.Request) {
+	if requirePrincipal(w, r) == nil {
+		return
+	}
+	handle(w, r, func() (any, error) {
+		return a.Maps.Live(r.Context(), time.Now())
+	})
+}
+
 func (a *App) mapSnapshot(w http.ResponseWriter, r *http.Request) {
 	handle(w, r, func() (any, error) {
 		return a.Snapshots.Status(r.Context())
@@ -912,7 +929,7 @@ func parseStatuses(values []string) ([]core.AppStatus, error) {
 			}
 			status := core.AppStatus(trimmed)
 			switch status {
-			case core.StatusDraft, core.StatusPending, core.StatusApproved,
+			case core.StatusDraft, core.StatusPending, core.StatusSitePending, core.StatusApproved,
 				core.StatusRejected, core.StatusExpired:
 				statuses = append(statuses, status)
 			default:

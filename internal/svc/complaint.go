@@ -147,7 +147,7 @@ func (s *ComplaintService) Detail(ctx context.Context, id int64, user *core.Prin
 		if complaint == nil {
 			return core.NotFound("投诉单不存在")
 		}
-		if !user.IsManager() && complaint.OwnerID != user.ID {
+		if !canAccessApplication(user, complaint.OwnerID) {
 			return core.Forbidden("无权查看他人的投诉")
 		}
 		vo = ToComplaintVO(complaint)

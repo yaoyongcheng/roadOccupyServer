@@ -128,6 +128,69 @@ func OverlapMinutes(startA, endA, startB, endB string) int {
 	return to - from
 }
 
+/* ------------------------------ 跨日时段 ------------------------------ */
+
+// instantAt 把 yyyy-MM-dd + HH:mm 合成绝对时刻；"24:00" 自动落到次日零点。
+func instantAt(date string, hm string) time.Time {
+	base, err := time.Parse("2006-01-02", strings.TrimSpace(date))
+	if err != nil {
+		return time.Time{}
+	}
+	return base.Add(time.Duration(ToMinutes(hm)) * time.Minute)
+}
+
+// SlotStart 单据时段的起点时刻。
+func (a *Application) SlotStart() time.Time {
+	return instantAt(string(a.ApplyDate), a.StartTime)
+}
+
+// SlotEnd 单据时段的终点时刻；跨日单据落在 ApplyEndDate 上，未跨日则落在 ApplyDate。
+func (a *Application) SlotEnd() time.Time {
+	if a.ApplyEndDate != nil && !a.ApplyEndDate.IsZero() {
+		return instantAt(string(*a.ApplyEndDate), a.EndTime)
+	}
+	return instantAt(string(a.ApplyDate), a.EndTime)
+}
+
+// SlotOverlapMinutes 两张单据的真实重叠分钟数，跨日也成立。
+func SlotOverlapMinutes(a, b *Application) int {
+	startA, endA := a.SlotStart(), a.SlotEnd()
+	startB, endB := b.SlotStart(), b.SlotEnd()
+	if startA.IsZero() || endA.IsZero() || startB.IsZero() || endB.IsZero() {
+		return 0
+	}
+	from := startA
+	if startB.After(from) {
+		from = startB
+	}
+	to := endA
+	if endB.Before(to) {
+		to = endB
+	}
+	if diff := int(to.Sub(from).Minutes()); diff > 0 {
+		return diff
+	}
+	return 0
+}
+
+// SlotText 时段文案：同日 "08:00–18:00"；跨日 "12-08 18:00–12-09 18:00"。
+func (a *Application) SlotText() string {
+	if a.ApplyEndDate != nil && !a.ApplyEndDate.IsZero() {
+		return shortDate(string(a.ApplyDate)) + " " + a.StartTime + "–" +
+			shortDate(string(*a.ApplyEndDate)) + " " + a.EndTime
+	}
+	return PeriodLabel(a.StartTime, a.EndTime)
+}
+
+// shortDate 2026-12-08 -> 12-08
+func shortDate(date string) string {
+	trimmed := strings.TrimSpace(date)
+	if len(trimmed) >= 10 {
+		return trimmed[5:10]
+	}
+	return trimmed
+}
+
 // EndDateTime 占道实际结束时刻：24:00 视为次日 00:00。
 func EndDateTime(date Date, endHM string) time.Time {
 	day, err := time.Parse(DateLayout, string(date))
@@ -150,7 +213,12 @@ func PeriodLabel(start, end string) string { return start + "–" + end }
 
 var Purposes = []string{"钢结构吊装", "混凝土浇筑", "构件卸车", "材料堆放", "其他"}
 
-var VehicleTypes = []string{"汽车吊", "天泵", "随车吊", "地泵", "混凝土泵车", "其他"}
+// VehicleTypes 是可选的车辆类型，与设计稿一致（登高车）。
+var VehicleTypes = []string{"汽车吊", "天泵", "随车吊", "地泵", "登高车", "其他"}
+
+// legacyVehicleTypes 是历史单据里出现过、现已不再可选，但校验仍需放行的类型，
+// 否则老单据保存/重提会被判成「车辆类型不在可选范围内」。
+var legacyVehicleTypes = []string{"混凝土泵车"}
 
 var SafetyMeasures = []string{"交通警示标志", "警戒线", "指挥人员", "夜间红灯", "围栏栏杆", "路锥", "其他"}
 
@@ -166,5 +234,7 @@ func contains(values []string, target string) bool {
 }
 
 func IsValidPurpose(purpose string) bool     { return contains(Purposes, purpose) }
-func IsValidVehicleType(t string) bool       { return contains(VehicleTypes, t) }
+func IsValidVehicleType(t string) bool {
+	return contains(VehicleTypes, t) || contains(legacyVehicleTypes, t)
+}
 func IsValidMeasure(measure string) bool     { return contains(SafetyMeasures, measure) }

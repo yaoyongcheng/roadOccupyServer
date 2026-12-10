@@ -22,17 +22,31 @@ func NewConflictService(store *data.Store, roads *RoadCatalog, cfg *config.Confi
 	return &ConflictService{store: store, roads: roads, properties: cfg}
 }
 
-// OpenStatuses 参与冲突判定的状态：待审批、已通过。
+// OpenStatuses 参与冲突判定的状态：待片区经理、待场保部、已通过。
 func OpenStatuses() []core.AppStatus {
-	return []core.AppStatus{core.StatusPending, core.StatusApproved}
+	return []core.AppStatus{core.StatusPending, core.StatusSitePending, core.StatusApproved}
 }
 
 // Hits 单张单据对外的冲突命中列表。
+// 跨日单据要把覆盖到的每一天的池子合并起来判定，否则「昨天起跨到今天」的单
+// 与「今天的单」之间只能单向判出冲突。
 func (s *ConflictService) Hits(ctx context.Context, self *core.Application) ([]core.ConflictHitVO, error) {
 	if self.ApplyDate.IsZero() {
 		return []core.ConflictHitVO{}, nil
 	}
-	pool, err := s.Pool(ctx, self.ApplyDate)
+	var pool []*core.Application
+	err := s.store.Read(ctx, func(ex data.Ex) error {
+		groups := make([][]*core.Application, 0, 2)
+		for _, date := range slotDates(self) {
+			loaded, err := data.FindApplicationsByDateAndStatuses(ctx, ex, date, OpenStatuses())
+			if err != nil {
+				return err
+			}
+			groups = append(groups, loaded)
+		}
+		pool = mergePools(groups...)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -53,15 +67,12 @@ func (s *ConflictService) HitsIn(ctx context.Context, self *core.Application, po
 		if !other.Status.IsOpen() {
 			continue
 		}
-		if other.ApplyDate != self.ApplyDate {
-			continue
-		}
 		for _, segment := range self.Segments {
 			otherType, ok := other.TypeOn(segment.FeatureID)
 			if !ok {
 				continue
 			}
-			overlap := core.OverlapMinutes(self.StartTime, self.EndTime, other.StartTime, other.EndTime)
+			overlap := core.SlotOverlapMinutes(self, other)
 			if overlap < threshold {
 				continue
 			}
@@ -85,9 +96,9 @@ func (s *ConflictService) HitsIn(ctx context.Context, self *core.Application, po
 				OverlapMinutes: overlap,
 				OtherUnit:      other.ApplicantUnit,
 				OtherPurpose:   other.Purpose,
-				OtherTime:      core.PeriodLabel(other.StartTime, other.EndTime),
+				OtherTime:      other.SlotText(),
 				OtherType:      otherType.Label(),
-				SelfTime:       core.PeriodLabel(self.StartTime, self.EndTime),
+				SelfTime:       self.SlotText(),
 			})
 		}
 	}
@@ -155,7 +166,7 @@ func (s *ConflictService) GroupsIn(ctx context.Context, date core.Date, pool []*
 		for i := 0; i < len(list); i++ {
 			for j := i + 1; j < len(list); j++ {
 				a, b := list[i], list[j]
-				overlap := core.OverlapMinutes(a.StartTime, a.EndTime, b.StartTime, b.EndTime)
+				overlap := core.SlotOverlapMinutes(a, b)
 				if overlap < threshold {
 					continue
 				}
@@ -211,8 +222,7 @@ func (s *ConflictService) HasConflictOn(featureID string, apps []*core.Applicati
 	threshold := s.properties.Occupy.ConflictOverlapMinutes
 	for i := 0; i < len(apps); i++ {
 		for j := i + 1; j < len(apps); j++ {
-			overlap := core.OverlapMinutes(apps[i].StartTime, apps[i].EndTime,
-				apps[j].StartTime, apps[j].EndTime)
+			overlap := core.SlotOverlapMinutes(apps[i], apps[j])
 			if overlap < threshold {
 				continue
 			}

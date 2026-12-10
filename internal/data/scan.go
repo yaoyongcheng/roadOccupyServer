@@ -73,6 +73,20 @@ func nullableID(value *int64) any {
 	return *value
 }
 
+func nullableDate(value *core.Date) any {
+	if value == nil || value.IsZero() {
+		return nil
+	}
+	return string(*value)
+}
+
+func nullableOccupyType(value *core.OccupyType) any {
+	if value == nil {
+		return nil
+	}
+	return string(*value)
+}
+
 func nullableAction(value *core.ApprovalAction) any {
 	if value == nil {
 		return nil

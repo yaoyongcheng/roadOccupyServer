@@ -321,6 +321,10 @@ func Project(raw *RawMap) (*Projection, error) {
 		result.Roads = append(result.Roads, road)
 	}
 
+	// 源系统没给路名注记的线段把名字落成「场内道路 N」，这里按空间关系绑到最近建筑上，
+	// 命名沿用「建筑名 + 方位 + 路」，绑不上就保留兜底名（详见 road_naming.go）。
+	BindFallbackRoadNames(result.Roads, parcels, int(ViewW))
+
 	result.Labels = BuildingLabels(parcels, int(ViewW), viewH)
 	result.SVG = buildSVG(parcels, lines, proj, int(ViewW), viewH, result.Labels)
 	return result, nil
@@ -584,7 +588,12 @@ func Features(roads []*core.Road) []core.MapFeatureVO {
 				Points:  rawPoints(road.PointsJSON),
 				LengthM: road.LengthM,
 			},
-			Props: &core.MapPropsVO{Width: road.WidthM, AllowHalf: road.AllowHalf},
+			Props: &core.MapPropsVO{
+				Width:        road.WidthM,
+				AllowHalf:    road.AllowHalf,
+				BuildingName: road.BuildingName,
+				NameSource:   road.NameSource,
+			},
 		})
 	}
 	return features

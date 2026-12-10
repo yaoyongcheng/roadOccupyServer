@@ -156,6 +156,10 @@ func (s *MapSnapshotService) load(ctx context.Context, row *data.SnapshotRow) (*
 		return nil, err
 	}
 
+	// 库里烘焙的路名可能还是旧版兜底名「场内道路 N」：读出面的坐标后按同一套
+	// 空间绑定规则重命名一次，不用重新从源系统同步也能生效（road_naming.go）。
+	BindFallbackRoadNames(roads, parcels, row.ViewW)
+
 	labels := LabelsOf(BuildingLabels(parcels, row.ViewW, row.ViewH))
 	if labels == nil {
 		labels = make([]core.MapLabelVO, 0)

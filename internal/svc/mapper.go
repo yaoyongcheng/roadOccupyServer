@@ -43,10 +43,15 @@ func (m *ApplicationMapper) ToSummary(ctx context.Context, app *core.Application
 	if err != nil {
 		return core.ApplicationSummaryVO{}, err
 	}
+	segments, err := m.Segments(ctx, app)
+	if err != nil {
+		return core.ApplicationSummaryVO{}, err
+	}
 
 	return core.ApplicationSummaryVO{
 		ID:               app.ID,
 		Code:             app.Code,
+		OwnerID:          app.OwnerID,
 		Status:           string(app.Status),
 		StatusLabel:      app.Status.Label(),
 		Source:           string(app.Source),
@@ -55,6 +60,7 @@ func (m *ApplicationMapper) ToSummary(ctx context.Context, app *core.Application
 		OccupyText:       occupyText,
 		RoadNames:        roadNames,
 		ApplyDate:        app.ApplyDate,
+		ApplyEndDate:     app.ApplyEndDate,
 		StartTime:        app.StartTime,
 		EndTime:          app.EndTime,
 		SlotText:         SlotText(app),
@@ -63,6 +69,9 @@ func (m *ApplicationMapper) ToSummary(ctx context.Context, app *core.Application
 		Contact:          app.Contact,
 		Phone:            app.Phone,
 		Purpose:          app.Purpose,
+		Reason:           app.Reason,
+		Segments:         segments,
+		Vehicles:         m.Vehicles(app),
 		SubmittedAt:      app.SubmittedAt,
 		CreatedAt:        stampPtr(app.CreatedAt),
 		UpdatedAt:        stampPtr(app.UpdatedAt),
@@ -103,6 +112,7 @@ func (m *ApplicationMapper) ToDetail(ctx context.Context, app *core.Application,
 		Reason:            app.Reason,
 		Purpose:           app.Purpose,
 		ApplyDate:         app.ApplyDate,
+		ApplyEndDate:      app.ApplyEndDate,
 		StartTime:         app.StartTime,
 		EndTime:           app.EndTime,
 		SlotText:          SlotText(app),
@@ -118,6 +128,7 @@ func (m *ApplicationMapper) ToDetail(ctx context.Context, app *core.Application,
 		History:           m.History(app),
 		Complaints:        complaints,
 		Conflicts:         conflicts,
+		AreaApproval:      m.AreaApproval(app),
 		Approval:          m.Approval(app),
 		Actions:           Actions(app, user),
 		Conflict:          len(conflicts) > 0,
@@ -160,18 +171,40 @@ func (m *ApplicationMapper) Segments(ctx context.Context, app *core.Application)
 }
 
 func (m *ApplicationMapper) Vehicles(app *core.Application) []core.VehicleVO {
+	// segment_id -> featureId，供前端按路段分组显示车辆。
+	featureOf := make(map[int64]string, len(app.Segments))
+	for _, segment := range app.Segments {
+		if segment.ID != 0 {
+			featureOf[segment.ID] = segment.FeatureID
+		}
+	}
 	list := make([]core.VehicleVO, 0, len(app.Vehicles))
 	for _, vehicle := range app.Vehicles {
 		name := vehicle.VehicleType
 		if vehicle.VehicleType == "其他" && vehicle.Note != nil && !isBlank(*vehicle.Note) {
 			name = *vehicle.Note
 		}
-		list = append(list, core.VehicleVO{
+		vo := core.VehicleVO{
 			Type:        vehicle.VehicleType,
 			Count:       vehicle.Quantity,
 			Note:        vehicle.Note,
+			AtM:         vehicle.AtM,
 			DisplayText: name + "×" + itoa(vehicle.Quantity),
-		})
+		}
+		if vehicle.SegmentID != nil {
+			vo.FeatureID = featureOf[*vehicle.SegmentID]
+		}
+		if vehicle.StartTime != nil {
+			vo.StartTime = *vehicle.StartTime
+		}
+		if vehicle.EndTime != nil {
+			vo.EndTime = *vehicle.EndTime
+		}
+		if vehicle.OccupyType != nil {
+			vo.OccupyType = string(*vehicle.OccupyType)
+			vo.OccupyText = vehicle.OccupyType.Label()
+		}
+		list = append(list, vo)
 	}
 	return list
 }
@@ -187,6 +220,25 @@ func (m *ApplicationMapper) History(app *core.Application) []core.HistoryVO {
 		})
 	}
 	return list
+}
+
+func (m *ApplicationMapper) AreaApproval(app *core.Application) *core.ApprovalVO {
+	if app.AreaApproverName == nil {
+		return nil
+	}
+	vo := &core.ApprovalVO{
+		ApproverID: app.AreaApproverID,
+		Approver:   *app.AreaApproverName,
+		Dept:       strValue(app.AreaApproverDept),
+		Time:       app.AreaApprovedAt,
+		Opinion:    app.AreaOpinion,
+	}
+	if app.AreaAction != nil {
+		action := string(*app.AreaAction)
+		vo.Action = &action
+		vo.ActionText = app.AreaAction.Label()
+	}
+	return vo
 }
 
 func (m *ApplicationMapper) Approval(app *core.Application) *core.ApprovalVO {
@@ -228,7 +280,7 @@ func (m *ApplicationMapper) RoadNames(ctx context.Context, app *core.Application
 	return join(names, "、"), nil
 }
 
-// SlotText 时段摘要：12-08 08:00-12:00。
+// SlotText 时段摘要：同日 12-08 08:00-12:00；跨日 12-08 18:00-12-09 18:00。
 func SlotText(app *core.Application) string {
 	if app.ApplyDate.IsZero() {
 		return ""
@@ -237,28 +289,43 @@ func SlotText(app *core.Application) string {
 	if len(raw) < 10 {
 		return ""
 	}
-	return raw[5:7] + "-" + raw[8:10] + " " + app.StartTime + "-" + app.EndTime
+	head := raw[5:7] + "-" + raw[8:10] + " " + app.StartTime
+	if app.ApplyEndDate != nil && !app.ApplyEndDate.IsZero() {
+		endRaw := string(*app.ApplyEndDate)
+		if len(endRaw) >= 10 {
+			head += "-" + endRaw[5:7] + "-" + endRaw[8:10] + " " + app.EndTime
+			return head
+		}
+	}
+	return head + "-" + app.EndTime
 }
 
-// Actions 按钮可用状态（与 Java 侧 actions() 完全一致）。
+// Actions 按钮可用状态。
+// 审批按钮按「当前处在哪一级」给：片区经理只能批 PENDING，场保部只能批 SITE_PENDING，
+// 越级由服务层和这里双重拦住。
 func Actions(app *core.Application, user *core.Principal) core.ActionFlagsVO {
 	owner := app.OwnerID == user.ID
+	approver := user.IsApprover()
 	manager := user.IsManager()
 	status := app.Status
 	return core.ActionFlagsVO{
-		CanWithdraw: owner && !manager && status == core.StatusPending,
-		CanResubmit: owner && !manager && status == core.StatusRejected,
-		CanContinue: owner && !manager && status == core.StatusDraft,
-		CanComplain: owner && !manager && status != core.StatusDraft,
-		CanApprove:  manager && status == core.StatusPending,
-		CanEdit:     manager && (status == core.StatusPending || status == core.StatusApproved),
+		CanWithdraw: owner && !approver && status == core.StatusPending,
+		CanResubmit: owner && !approver && status == core.StatusRejected,
+		CanContinue: owner && !approver && status == core.StatusDraft,
+		CanComplain: owner && !approver && status != core.StatusDraft,
+		CanApprove: (user.IsAreaManager() && status == core.StatusPending) ||
+			(manager && status == core.StatusSitePending),
+		CanEdit: manager && (status == core.StatusPending || status == core.StatusSitePending ||
+			status == core.StatusApproved),
 	}
 }
 
 func statusSentence(app *core.Application) string {
 	switch app.Status {
 	case core.StatusPending:
-		return "已提交，等待场保部审批"
+		return "待审批，等待片区经理审批"
+	case core.StatusSitePending:
+		return "待审批，片区经理已审批，等待场保部审批"
 	case core.StatusApproved:
 		if app.AdjustNote != nil && *app.AdjustNote != "" {
 			return "已通过。场保部已调整本单，请按调整说明落实现场"

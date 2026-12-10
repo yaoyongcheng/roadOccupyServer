@@ -80,14 +80,16 @@ func buildContextRoads() []ContextRoad {
 		}
 	}
 	if len(north) >= 2 {
-		roads = append(roads, ContextRoad{Name: "武咸路", Points: north, WidthM: 34, Fill: "#FFF0BB", Casing: "#FFFFFF", Label: true, LabelAt: 0.45})
+		// 现场路牌与业主截图都是「武威路」，旧数据里的「武咸路」是笔误。
+		roads = append(roads, ContextRoad{Name: "武威路", Points: north, WidthM: 34, Fill: "#FFF0BB", Casing: "#FFFFFF", Label: true, LabelAt: 0.45})
 	}
 	roads = append(roads, ContextRoad{Name: "黄金园路", Points: goldenGarden, WidthM: 34, Fill: "#FFF0BB", Casing: "#FFFFFF", Label: true, LabelAt: 0.72})
 	roads = append(roads,
 		ContextRoad{Name: "黄金园路辅路", Points: offsetLine(goldenGarden, -serviceOffsetM), WidthM: 8, Fill: "#FFFFFF", Casing: "#C9D0D8", Label: true, LabelAt: 0.3},
 		ContextRoad{Name: "黄金园路辅路", Points: offsetLine(goldenGarden, serviceOffsetM), WidthM: 8, Fill: "#FFFFFF", Casing: "#C9D0D8", Label: false, LabelAt: 0.5},
 	)
-	roads = append(roads, ContextRoad{Name: "龙家湖大桥", Points: longjiahuBridge, WidthM: 30, Fill: "#FFAC4D", Casing: "#E08A2B", Label: true, LabelAt: 0.5})
+	// 桥名不在「路名白名单」里，重新同步快照后也不该重新冒出来。
+	roads = append(roads, ContextRoad{Name: "龙家湖大桥", Points: longjiahuBridge, WidthM: 30, Fill: "#FFAC4D", Casing: "#E08A2B", Label: false, LabelAt: 0.5})
 	return roads
 }
 

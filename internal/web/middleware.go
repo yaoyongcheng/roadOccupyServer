@@ -174,17 +174,26 @@ func bearerToken(header string) (string, bool) {
 
 // requireRole 角色校验，对应 Spring 的 @PreAuthorize("hasRole('X')")。
 func requireRole(role core.Role, fn http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		principal := principalOf(r.Context())
-		if principal == nil {
-			unauthorized(w, r, core.CodeUnauthorized)
-			return
-		}
-		if principal.Role != role {
+	return requireAnyRole(role)(fn)
+}
+
+// requireAnyRole 允许列表中的任一角色访问（如审批接口同时开放给片区经理与场保部）。
+func requireAnyRole(roles ...core.Role) func(http.HandlerFunc) http.HandlerFunc {
+	return func(fn http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			principal := principalOf(r.Context())
+			if principal == nil {
+				unauthorized(w, r, core.CodeUnauthorized)
+				return
+			}
+			for _, role := range roles {
+				if principal.Role == role {
+					fn(w, r)
+					return
+				}
+			}
 			writeFail(w, r, core.CodeForbidden, core.CodeForbidden.DefaultMessage, nil)
-			return
 		}
-		fn(w, r)
 	}
 }
 

@@ -34,6 +34,11 @@ func (s *MeetingService) Meeting(ctx context.Context, date *core.Date) (core.Mee
 		if err != nil {
 			return err
 		}
+		pendingSite, err := data.CountApplicationsByDateAndStatus(ctx, ex, target, core.StatusSitePending)
+		if err != nil {
+			return err
+		}
+		pending += pendingSite
 		groupVOs, err := s.toVOs(ctx, groups)
 		if err != nil {
 			return err
@@ -95,6 +100,12 @@ func (s *MeetingService) Confirm(ctx context.Context, date *core.Date, force boo
 		if err != nil {
 			return err
 		}
+		// 已过片区经理、等场保部的单也要一起确认，否则协调会确认后还挂在待审批
+		pendingSite, err := data.FindApplicationsByDateAndStatus(ctx, ex, target, core.StatusSitePending)
+		if err != nil {
+			return err
+		}
+		pending = append(pending, pendingSite...)
 		now := time.Now()
 		for _, app := range pending {
 			base := len(app.History)
@@ -168,5 +179,6 @@ func targetDate(date *core.Date) core.Date {
 	if date != nil && !date.IsZero() {
 		return *date
 	}
-	return core.DateOf(time.Now().AddDate(0, 0, 1))
+	// 劳务端按「当天 18:00 → 次日 18:00」申请，协调会默认看当天的单据
+	return core.DateOf(time.Now())
 }

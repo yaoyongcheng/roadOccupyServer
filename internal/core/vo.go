@@ -23,23 +23,30 @@ type LoginVO struct {
 }
 
 type SegmentVO struct {
-	FeatureID     string  `json:"featureId"`
-	RoadName      string  `json:"roadName"`
-	Area          string  `json:"area"`
-	RoadLengthM   float64 `json:"roadLengthM"`
-	RangeMode     string  `json:"rangeMode"`
-	StartM        int     `json:"startM"`
-	EndM          int     `json:"endM"`
-	OccupyType    string  `json:"occupyType"`
-	OccupyText    string  `json:"occupyText"`
-	ChainageText  string  `json:"chainageText"`
+	FeatureID    string  `json:"featureId"`
+	RoadName     string  `json:"roadName"`
+	Area         string  `json:"area"`
+	RoadLengthM  float64 `json:"roadLengthM"`
+	RangeMode    string  `json:"rangeMode"`
+	StartM       int     `json:"startM"`
+	EndM         int     `json:"endM"`
+	OccupyType   string  `json:"occupyType"`
+	OccupyText   string  `json:"occupyText"`
+	ChainageText string  `json:"chainageText"`
 }
 
 type VehicleVO struct {
-	Type        string `json:"type"`
-	Count       int    `json:"count"`
+	Type string `json:"type"`
+	// FeatureID 车辆所属路段；旧数据为空表示申请级车辆。
+	FeatureID   string  `json:"featureId,omitempty"`
+	Count       int     `json:"count"`
 	Note        *string `json:"note,omitempty"`
-	DisplayText string `json:"displayText"`
+	StartTime   string  `json:"startTime,omitempty"`
+	EndTime     string  `json:"endTime,omitempty"`
+	OccupyType  string  `json:"occupyType,omitempty"`
+	OccupyText  string  `json:"occupyText,omitempty"`
+	AtM         *int    `json:"atM,omitempty"`
+	DisplayText string  `json:"displayText"`
 }
 
 type HistoryChangeVO struct {
@@ -56,14 +63,14 @@ type HistoryVO struct {
 }
 
 type ApprovalVO struct {
-	ApproverID *int64   `json:"approverId,omitempty"`
-	Approver   string   `json:"approver"`
-	Dept       string   `json:"dept"`
+	ApproverID *int64     `json:"approverId,omitempty"`
+	Approver   string     `json:"approver"`
+	Dept       string     `json:"dept"`
 	Time       *Timestamp `json:"time,omitempty"`
-	Opinion    *string  `json:"opinion,omitempty"`
-	Action     *string  `json:"action,omitempty"`
-	ActionText string   `json:"actionText"`
-	AdjustNote *string  `json:"adjustNote,omitempty"`
+	Opinion    *string    `json:"opinion,omitempty"`
+	Action     *string    `json:"action,omitempty"`
+	ActionText string     `json:"actionText"`
+	AdjustNote *string    `json:"adjustNote,omitempty"`
 }
 
 type ComplaintReplyVO struct {
@@ -74,22 +81,22 @@ type ComplaintReplyVO struct {
 }
 
 type ComplaintVO struct {
-	ID            int64              `json:"id"`
-	ApplicationID int64              `json:"applicationId"`
-	AppCode       string             `json:"appCode"`
-	ApplicantUnit string             `json:"applicantUnit"`
-	Contact       string             `json:"contact"`
-	Phone         string             `json:"phone"`
-	RoadText      string             `json:"roadText"`
-	Date          Date               `json:"date"`
-	StartTime     string             `json:"startTime"`
-	EndTime       string             `json:"endTime"`
-	Reason        string             `json:"reason"`
-	Photos        []string           `json:"photos"`
-	Status        string             `json:"status"`
-	StatusLabel   string             `json:"statusLabel"`
-	CreatedAt     *Timestamp         `json:"createdAt,omitempty"`
-	Reply         *ComplaintReplyVO  `json:"reply,omitempty"`
+	ID            int64             `json:"id"`
+	ApplicationID int64             `json:"applicationId"`
+	AppCode       string            `json:"appCode"`
+	ApplicantUnit string            `json:"applicantUnit"`
+	Contact       string            `json:"contact"`
+	Phone         string            `json:"phone"`
+	RoadText      string            `json:"roadText"`
+	Date          Date              `json:"date"`
+	StartTime     string            `json:"startTime"`
+	EndTime       string            `json:"endTime"`
+	Reason        string            `json:"reason"`
+	Photos        []string          `json:"photos"`
+	Status        string            `json:"status"`
+	StatusLabel   string            `json:"statusLabel"`
+	CreatedAt     *Timestamp        `json:"createdAt,omitempty"`
+	Reply         *ComplaintReplyVO `json:"reply,omitempty"`
 }
 
 type ConflictHitVO struct {
@@ -117,65 +124,75 @@ type ActionFlagsVO struct {
 }
 
 type ApplicationSummaryVO struct {
-	ID               int64      `json:"id"`
-	Code             string     `json:"code"`
-	Status           string     `json:"status"`
-	StatusLabel      string     `json:"statusLabel"`
-	Source           string     `json:"source"`
-	SourceLabel      string     `json:"sourceLabel"`
-	OccupyType       string     `json:"occupyType"`
-	OccupyText       string     `json:"occupyText"`
-	RoadNames        string     `json:"roadNames"`
-	ApplyDate        Date       `json:"applyDate"`
-	StartTime        string     `json:"startTime"`
-	EndTime          string     `json:"endTime"`
-	SlotText         string     `json:"slotText"`
-	ApplicantUnit    string     `json:"applicantUnit"`
-	UnitShort        string     `json:"unitShort"`
-	Contact          string     `json:"contact"`
-	Phone            string     `json:"phone"`
-	Purpose          string     `json:"purpose"`
-	SubmittedAt      *Timestamp `json:"submittedAt,omitempty"`
-	CreatedAt        *Timestamp `json:"createdAt,omitempty"`
-	UpdatedAt        *Timestamp `json:"updatedAt,omitempty"`
-	Conflict         bool       `json:"conflict"`
-	ConflictSeverity *string    `json:"conflictSeverity,omitempty"`
+	ID   int64  `json:"id"`
+	Code string `json:"code"`
+	// 归属账号：前端据此做二次归属校验（scope=MINE 时只展示与登录账号一致的单据）
+	OwnerID       int64  `json:"ownerId"`
+	Status        string `json:"status"`
+	StatusLabel   string `json:"statusLabel"`
+	Source        string `json:"source"`
+	SourceLabel   string `json:"sourceLabel"`
+	OccupyType    string `json:"occupyType"`
+	OccupyText    string `json:"occupyText"`
+	RoadNames     string `json:"roadNames"`
+	ApplyDate     Date   `json:"applyDate"`
+	ApplyEndDate  *Date  `json:"applyEndDate,omitempty"`
+	StartTime     string `json:"startTime"`
+	EndTime       string `json:"endTime"`
+	SlotText      string `json:"slotText"`
+	ApplicantUnit string `json:"applicantUnit"`
+	UnitShort     string `json:"unitShort"`
+	Contact       string `json:"contact"`
+	Phone         string `json:"phone"`
+	Purpose       string `json:"purpose"`
+	// 列表卡片要按设计稿展示「申请原因 + 路段分组车辆行」，摘要一并带回这三项。
+	// 明细字段与详情接口同构，避免列表为了这些内容再逐单请求详情（N+1）。
+	Reason           string      `json:"reason"`
+	Segments         []SegmentVO `json:"segments"`
+	Vehicles         []VehicleVO `json:"vehicles"`
+	SubmittedAt      *Timestamp  `json:"submittedAt,omitempty"`
+	CreatedAt        *Timestamp  `json:"createdAt,omitempty"`
+	UpdatedAt        *Timestamp  `json:"updatedAt,omitempty"`
+	Conflict         bool        `json:"conflict"`
+	ConflictSeverity *string     `json:"conflictSeverity,omitempty"`
 }
 
 type ApplicationDetailVO struct {
-	ID                int64                `json:"id"`
-	Code              string               `json:"code"`
-	Status            string               `json:"status"`
-	StatusLabel       string               `json:"statusLabel"`
-	StatusSentence    string               `json:"statusSentence"`
-	Source            string               `json:"source"`
-	SourceLabel       string               `json:"sourceLabel"`
-	OwnerID           int64                `json:"ownerId"`
-	ApplicantUnit     string               `json:"applicantUnit"`
-	UnitShort         string               `json:"unitShort"`
-	Contact           string               `json:"contact"`
-	Phone             string               `json:"phone"`
-	Reason            string               `json:"reason"`
-	Purpose           string               `json:"purpose"`
-	ApplyDate         Date                 `json:"applyDate"`
-	StartTime         string               `json:"startTime"`
-	EndTime           string               `json:"endTime"`
-	SlotText          string               `json:"slotText"`
-	DefaultOccupy     string               `json:"defaultOccupy"`
-	DefaultOccupyText string               `json:"defaultOccupyText"`
-	Remark            *string              `json:"remark,omitempty"`
-	SubmittedAt       *Timestamp           `json:"submittedAt,omitempty"`
-	CreatedAt         *Timestamp           `json:"createdAt,omitempty"`
-	UpdatedAt         *Timestamp           `json:"updatedAt,omitempty"`
-	Segments          []SegmentVO          `json:"segments"`
-	Vehicles          []VehicleVO          `json:"vehicles"`
-	Safety            []string             `json:"safety"`
-	History           []HistoryVO          `json:"history"`
-	Complaints        []ComplaintVO        `json:"complaints"`
-	Conflicts         []ConflictHitVO      `json:"conflicts"`
-	Approval          *ApprovalVO          `json:"approval,omitempty"`
-	Actions           ActionFlagsVO        `json:"actions"`
-	Conflict          bool                 `json:"conflict"`
+	ID                int64           `json:"id"`
+	Code              string          `json:"code"`
+	Status            string          `json:"status"`
+	StatusLabel       string          `json:"statusLabel"`
+	StatusSentence    string          `json:"statusSentence"`
+	Source            string          `json:"source"`
+	SourceLabel       string          `json:"sourceLabel"`
+	OwnerID           int64           `json:"ownerId"`
+	ApplicantUnit     string          `json:"applicantUnit"`
+	UnitShort         string          `json:"unitShort"`
+	Contact           string          `json:"contact"`
+	Phone             string          `json:"phone"`
+	Reason            string          `json:"reason"`
+	Purpose           string          `json:"purpose"`
+	ApplyDate         Date            `json:"applyDate"`
+	ApplyEndDate      *Date           `json:"applyEndDate,omitempty"`
+	StartTime         string          `json:"startTime"`
+	EndTime           string          `json:"endTime"`
+	SlotText          string          `json:"slotText"`
+	DefaultOccupy     string          `json:"defaultOccupy"`
+	DefaultOccupyText string          `json:"defaultOccupyText"`
+	Remark            *string         `json:"remark,omitempty"`
+	SubmittedAt       *Timestamp      `json:"submittedAt,omitempty"`
+	CreatedAt         *Timestamp      `json:"createdAt,omitempty"`
+	UpdatedAt         *Timestamp      `json:"updatedAt,omitempty"`
+	Segments          []SegmentVO     `json:"segments"`
+	Vehicles          []VehicleVO     `json:"vehicles"`
+	Safety            []string        `json:"safety"`
+	History           []HistoryVO     `json:"history"`
+	Complaints        []ComplaintVO   `json:"complaints"`
+	Conflicts         []ConflictHitVO `json:"conflicts"`
+	AreaApproval      *ApprovalVO     `json:"areaApproval,omitempty"`
+	Approval          *ApprovalVO     `json:"approval,omitempty"`
+	Actions           ActionFlagsVO   `json:"actions"`
+	Conflict          bool            `json:"conflict"`
 }
 
 type WorkbenchSummaryVO struct {
@@ -186,21 +203,21 @@ type WorkbenchSummaryVO struct {
 }
 
 type ConflictGroupVO struct {
-	Key             string                `json:"key"`
-	Date            Date                  `json:"date"`
-	FeatureID       string                `json:"featureId"`
-	RoadName        string                `json:"roadName"`
-	Severity        string                `json:"severity"`
-	SeverityLabel   string                `json:"severityLabel"`
-	OverlapText     string                `json:"overlapText"`
-	Applications    []ApplicationSummaryVO `json:"applications"`
+	Key           string                 `json:"key"`
+	Date          Date                   `json:"date"`
+	FeatureID     string                 `json:"featureId"`
+	RoadName      string                 `json:"roadName"`
+	Severity      string                 `json:"severity"`
+	SeverityLabel string                 `json:"severityLabel"`
+	OverlapText   string                 `json:"overlapText"`
+	Applications  []ApplicationSummaryVO `json:"applications"`
 }
 
 type MeetingVO struct {
-	Date          Date               `json:"date"`
-	MeetingWindow string             `json:"meetingWindow"`
-	PendingCount  int64              `json:"pendingCount"`
-	ConflictCount int                `json:"conflictCount"`
+	Date          Date              `json:"date"`
+	MeetingWindow string            `json:"meetingWindow"`
+	PendingCount  int64             `json:"pendingCount"`
+	ConflictCount int               `json:"conflictCount"`
 	Groups        []ConflictGroupVO `json:"groups"`
 }
 
@@ -249,6 +266,10 @@ type MapGeometryVO struct {
 type MapPropsVO struct {
 	Width     float64 `json:"width"`
 	AllowHalf bool    `json:"allowHalf"`
+	// BuildingName 该路段绑定的建筑名（源系统自带路名的路段为空）
+	BuildingName string `json:"buildingName,omitempty"`
+	// NameSource 路名来源：source / building / fallback
+	NameSource string `json:"nameSource,omitempty"`
 }
 
 type MapFeatureVO struct {
@@ -314,12 +335,12 @@ type RoadApplicationVO struct {
 }
 
 type RoadStateVO struct {
-	FeatureID   string               `json:"featureId"`
-	Name        string               `json:"name"`
-	Area        string               `json:"area"`
-	Tone        string               `json:"tone"`
-	ToneLabel   string               `json:"toneLabel"`
-	RoadLengthM float64              `json:"roadLengthM"`
+	FeatureID    string              `json:"featureId"`
+	Name         string              `json:"name"`
+	Area         string              `json:"area"`
+	Tone         string              `json:"tone"`
+	ToneLabel    string              `json:"toneLabel"`
+	RoadLengthM  float64             `json:"roadLengthM"`
 	Applications []RoadApplicationVO `json:"applications"`
 }
 
@@ -338,6 +359,50 @@ type OverviewVO struct {
 	PeriodText  string            `json:"periodText"`
 	Summary     OverviewSummaryVO `json:"summary"`
 	Roads       []RoadStateVO     `json:"roads"`
+}
+
+// LivePointVO 实时地图上的一个占道点位：当前时刻正在占道的一台车
+// （路段没有任何车辆时，退化为一段「无车辆的占道路段」）。
+//
+// 与总图的 RoadApplicationVO 区别在于这里是点位粒度：带 atM（沿路段里程），
+// 前端据此在地图上画车辆点并贴气泡，所以不带联系方式等无关字段。
+type LivePointVO struct {
+	// Key 点位唯一键（单据 + 路段 + 序号），前端用作气泡与点位的关联 id
+	Key           string `json:"key"`
+	AppID         int64  `json:"appId"`
+	Code          string `json:"code"`
+	FeatureID     string `json:"featureId"`
+	RoadName      string `json:"roadName"`
+	AtM           int    `json:"atM"`
+	VehicleType   string `json:"vehicleType"`
+	Quantity      int    `json:"quantity"`
+	OccupyType    string `json:"occupyType"`
+	StartTime     string `json:"startTime"`
+	EndTime       string `json:"endTime"`
+	Date          Date   `json:"date"`
+	EndDate       *Date  `json:"endDate,omitempty"`
+	ApplicantUnit string `json:"applicantUnit"`
+	UnitShort     string `json:"unitShort"`
+	Status        string `json:"status"`
+	StatusLabel   string `json:"statusLabel"`
+}
+
+// LiveRoadVO 路段此刻的着色（full / half / free）。
+type LiveRoadVO struct {
+	FeatureID string `json:"featureId"`
+	Name      string `json:"name"`
+	Tone      string `json:"tone"`
+}
+
+// LiveMapVO 实时地图快照：服务器当前时刻 + 正在占道的点位 + 路段着色。
+type LiveMapVO struct {
+	Now       Timestamp     `json:"now"`
+	Date      Date          `json:"date"`
+	Points    []LivePointVO `json:"points"`
+	Roads     []LiveRoadVO  `json:"roads"`
+	FullCount int           `json:"fullCount"`
+	HalfCount int           `json:"halfCount"`
+	RoadCount int           `json:"roadCount"`
 }
 
 type CredentialVO struct {

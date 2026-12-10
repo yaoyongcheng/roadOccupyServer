@@ -7,14 +7,20 @@ import "time"
 type Role string
 
 const (
-	RoleLabor   Role = "LABOR"
-	RoleManager Role = "MANAGER"
+	RoleLabor Role = "LABOR"
+	// RoleAreaManager 片区经理：只负责第一级审批，通过后转场保部
+	RoleAreaManager Role = "AREA_MANAGER"
+	RoleManager     Role = "MANAGER"
 )
 
 func (r Role) Label() string {
 	switch r {
 	case RoleLabor:
 		return "劳务分包"
+	case RoleAreaManager:
+		// 片区经理在业务上归属项目管理人员，界面上不单列一个角色；
+		// 系统内部仍用 AREA_MANAGER 区分「先批哪一级」。
+		return "项目管理人员"
 	case RoleManager:
 		return "项目管理人员"
 	}
@@ -22,23 +28,25 @@ func (r Role) Label() string {
 }
 
 // AppStatus 申请单状态机：
-// DRAFT -> PENDING -> APPROVED -> EXPIRED；PENDING -> DRAFT（撤回）、PENDING -> REJECTED（驳回）；
+// DRAFT -> PENDING（待片区经理）-> SITE_PENDING（待场保部）-> APPROVED -> EXPIRED；
+// PENDING -> DRAFT（撤回）；PENDING / SITE_PENDING -> REJECTED（驳回）；
 // REJECTED -> PENDING（修改后重提）；APPROVED -> REJECTED（管理员取消占道）。
 type AppStatus string
 
 const (
-	StatusDraft    AppStatus = "DRAFT"
-	StatusPending  AppStatus = "PENDING"
-	StatusApproved AppStatus = "APPROVED"
-	StatusRejected AppStatus = "REJECTED"
-	StatusExpired  AppStatus = "EXPIRED"
+	StatusDraft       AppStatus = "DRAFT"
+	StatusPending     AppStatus = "PENDING"
+	StatusSitePending AppStatus = "SITE_PENDING"
+	StatusApproved    AppStatus = "APPROVED"
+	StatusRejected    AppStatus = "REJECTED"
+	StatusExpired     AppStatus = "EXPIRED"
 )
 
 func (s AppStatus) Label() string {
 	switch s {
 	case StatusDraft:
 		return "草稿"
-	case StatusPending:
+	case StatusPending, StatusSitePending:
 		return "待审批"
 	case StatusApproved:
 		return "已通过"
@@ -50,10 +58,12 @@ func (s AppStatus) Label() string {
 	return string(s)
 }
 
-func (s AppStatus) IsOpen() bool { return s == StatusPending || s == StatusApproved }
+func (s AppStatus) IsOpen() bool {
+	return s == StatusPending || s == StatusSitePending || s == StatusApproved
+}
 
 func AppStatuses() []AppStatus {
-	return []AppStatus{StatusDraft, StatusPending, StatusApproved, StatusRejected, StatusExpired}
+	return []AppStatus{StatusDraft, StatusPending, StatusSitePending, StatusApproved, StatusRejected, StatusExpired}
 }
 
 type OccupyType string
@@ -170,6 +180,10 @@ type Road struct {
 	AllowHalf      bool
 	SortNo         int
 	SourceGeometry string
+	// BuildingName 兜底路名（原「场内道路 N」）绑定的建筑，未绑定为空
+	BuildingName string
+	// NameSource 路名来源：source=源系统注记 / building=按最近建筑生成 / fallback=未绑定，保留兜底名
+	NameSource string
 }
 
 type Application struct {
@@ -183,6 +197,8 @@ type Application struct {
 	Reason        string
 	Purpose       string
 	ApplyDate     Date
+	// ApplyEndDate 为跨日时段的结束日期；为空表示当日单据，按 ApplyDate + EndTime 计算。
+	ApplyEndDate  *Date
 	StartTime     string
 	EndTime       string
 	DefaultOccupy OccupyType
@@ -191,6 +207,14 @@ type Application struct {
 
 	Remark          *string
 	SubmittedAt     *Timestamp
+	// 片区经理审批（第一级）
+	AreaApproverID   *int64
+	AreaApproverName *string
+	AreaApproverDept *string
+	AreaApprovedAt   *Timestamp
+	AreaOpinion      *string
+	AreaAction       *ApprovalAction
+	// 场保部审批（第二级）
 	ApproverID      *int64
 	ApproverName    *string
 	ApproverDept    *string
@@ -221,10 +245,20 @@ type ApplicationSegment struct {
 type ApplicationVehicle struct {
 	ID            int64
 	ApplicationID int64
-	VehicleType   string
-	Quantity      int
-	Note          *string
-	SortNo        int
+	// SegmentID 指向本单的路段；为空表示旧的申请级车辆（不分路段、无独立时段）。
+	SegmentID   *int64
+	VehicleType string
+	Quantity    int
+	// StartTime/EndTime 为这辆车自己的占道时段，为空时沿用申请级时段。
+	StartTime  *string
+	EndTime    *string
+	OccupyType *OccupyType
+	// AtM 是车辆在地图上的点位（沿路段里程，米）。
+	AtM  *int
+	Note *string
+	// FeatureID 只在写入前用来解析 segment_id，不落库。
+	FeatureID string
+	SortNo    int
 }
 
 type ApplicationSafety struct {
@@ -307,3 +341,10 @@ type Principal struct {
 }
 
 func (p *Principal) IsManager() bool { return p != nil && p.Role == RoleManager }
+
+// IsAreaManager 片区经理：负责第一级审批（PENDING -> SITE_PENDING）
+func (p *Principal) IsAreaManager() bool { return p != nil && p.Role == RoleAreaManager }
+
+// IsApprover 可以参与审批的角色（片区经理 / 场保部管理员），
+// 与「劳务分包」相对；数据可见范围、详情访问都按它放行。
+func (p *Principal) IsApprover() bool { return p.IsManager() || p.IsAreaManager() }

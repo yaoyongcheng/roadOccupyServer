@@ -23,7 +23,8 @@ func NewAuthService(store *data.Store, tokens *JwtProvider) *AuthService {
 func (s *AuthService) Login(ctx context.Context, req *LoginRequest) (*core.LoginVO, error) {
 	account := strings.TrimSpace(req.Account)
 	// 角色字段在 Java 侧是枚举，非法取值会直接反序列化失败（400）
-	if role := strings.TrimSpace(req.Role); role != "" && role != string(core.RoleLabor) && role != string(core.RoleManager) {
+	if role := strings.TrimSpace(req.Role); role != "" && role != string(core.RoleLabor) &&
+		role != string(core.RoleManager) && role != string(core.RoleAreaManager) {
 		return nil, core.Invalid("请求参数格式不正确")
 	}
 
@@ -42,7 +43,7 @@ func (s *AuthService) Login(ctx context.Context, req *LoginRequest) (*core.Login
 		if !VerifyPassword(user.PasswordHash, req.Password) {
 			return core.NewError(core.CodeBadCredentials)
 		}
-		if role := strings.TrimSpace(req.Role); role != "" && role != string(user.Role) {
+		if role := strings.TrimSpace(req.Role); role != "" && roleGroup(core.Role(role)) != roleGroup(user.Role) {
 			return core.Forbidden("账号与所选角色不匹配，请重新选择身份")
 		}
 		issued, err := s.issueTokens(ctx, ex, user)
@@ -117,6 +118,17 @@ func (s *AuthService) Me(ctx context.Context, principal *core.Principal) (*core.
 		return nil
 	})
 	return vo, err
+}
+
+// roleGroup 角色归类。
+// 片区经理在业务上属于「项目管理人员」，登录页也只提供「劳务分包 / 项目管理人员」两个身份，
+// 所以登录时把 AREA_MANAGER 与 MANAGER 归为同一组做匹配；
+// 系统内部仍保留 AREA_MANAGER 原值，用于判断先批哪一级。
+func roleGroup(r core.Role) core.Role {
+	if r == core.RoleAreaManager {
+		return core.RoleManager
+	}
+	return r
 }
 
 func (s *AuthService) issueTokens(ctx context.Context, ex data.Ex, user *core.User) (*core.LoginVO, error) {
