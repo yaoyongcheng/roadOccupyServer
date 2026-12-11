@@ -102,7 +102,7 @@ func Load() (*Config, error) {
 			MaxSegments:            envInt("OCCUPY_MAX_SEGMENTS", 8),
 			MaxSubmitSegments:      envInt("OCCUPY_MAX_SUBMIT_SEGMENTS", 8),
 			MinSegmentMeters:       envInt("OCCUPY_MIN_SEGMENT_METERS", 10),
-			ConflictOverlapMinutes: envInt("OCCUPY_CONFLICT_OVERLAP_MINUTES", 30),
+			ConflictOverlapMinutes: envInt("OCCUPY_CONFLICT_OVERLAP_MINUTES", 0),
 			MaxPhotos:              envInt("OCCUPY_MAX_PHOTOS", 3),
 		},
 		Cors: Cors{

@@ -106,13 +106,17 @@ func (s *MapService) Overview(ctx context.Context, date *core.Date, startTime, e
 	if !core.IsValidTime(start) || !core.IsValidEndTime(end) {
 		return nil, core.Invalid("时段格式应为 HH:mm（结束可为 24:00）")
 	}
-	if core.ToMinutes(end) <= core.ToMinutes(start) {
+	// 结束钟点等于开始钟点 = 跨日周期（18:00 → 次日 18:00），这是总图的默认口径；
+	// 只有真正倒退的钟点才算非法。
+	if core.ToMinutes(end) < core.ToMinutes(start) {
 		return nil, core.Invalid("结束时间要晚于开始时间")
 	}
+	period, _ := core.PeriodWindow(*date, start, end)
+	endDate := core.DateOf(period.End)
 
 	var all []*core.Application
 	if err := s.store.Read(ctx, func(ex data.Ex) error {
-		loaded, err := data.FindApplicationsByDateAndStatuses(ctx, ex, *date, OpenStatuses())
+		loaded, err := data.FindApplicationsByDateSpanAndStatuses(ctx, ex, *date, endDate, OpenStatuses())
 		all = loaded
 		return err
 	}); err != nil {
@@ -120,12 +124,29 @@ func (s *MapService) Overview(ctx context.Context, date *core.Date, startTime, e
 	}
 	viewApps := make([]*core.Application, 0, len(all))
 	for _, app := range all {
-		if core.OverlapMinutes(start, end, app.StartTime, app.EndTime) > 0 {
+		// 与「占道时间」同一口径：18:00–18:00 的周期单也表示整日占道
+		if app.OccupiesPeriod(*date, start, end) {
 			viewApps = append(viewApps, app)
 		}
 	}
 
+	// 总图只画「预审批 / 已审批」的点位：这两档才是定稿的占道结论，
+	// 待审批（片区经理环节与场保环节）不上图，只计数给「一键审批」提示用。
 	summary := core.OverviewSummaryVO{}
+	shown := make([]*core.Application, 0, len(viewApps))
+	for _, app := range viewApps {
+		switch app.Status {
+		case core.StatusPending:
+			summary.Pending++
+		case core.StatusSitePending:
+			summary.SitePending++
+			shown = append(shown, app)
+		case core.StatusApproved:
+			shown = append(shown, app)
+		}
+	}
+	viewApps = shown
+
 	roadStates := make([]core.RoadStateVO, 0, 128)
 	for _, road := range s.roads.All(ctx) {
 		related := make([]*core.Application, 0, 4)
@@ -166,6 +187,7 @@ func (s *MapService) Overview(ctx context.Context, date *core.Date, startTime, e
 			occupyType, _ := app.TypeOn(road.FeatureID)
 			// 状态文案统一走 core.AppStatus.Label()，避免这里再写一套
 			statusLabel := app.Status.Label()
+			segment, stops := roadSliceOf(app, road.FeatureID)
 			appVOs = append(appVOs, core.RoadApplicationVO{
 				ID:            app.ID,
 				Code:          app.Code,
@@ -173,10 +195,17 @@ func (s *MapService) Overview(ctx context.Context, date *core.Date, startTime, e
 				Contact:       app.Contact,
 				Phone:         app.Phone,
 				Purpose:       app.Purpose,
+				Reason:        app.Reason,
 				OccupyType:    string(occupyType),
 				OccupyText:    occupyType.Label(),
 				Time:          app.StartTime + "-" + app.EndTime,
 				Vehicles:      vehicles,
+				ApplyDate:     app.ApplyDate,
+				ApplyEndDate:  app.ApplyEndDate,
+				RangeMode:     string(segment.RangeMode),
+				StartM:        segment.StartM,
+				EndM:          segment.EndM,
+				Stops:         stops,
 				Status:        string(app.Status),
 				StatusLabel:   statusLabel,
 				Conflict:      roadConflict,
@@ -198,7 +227,7 @@ func (s *MapService) Overview(ctx context.Context, date *core.Date, startTime, e
 		Date:        *date,
 		StartTime:   start,
 		EndTime:     end,
-		PeriodLabel: core.PeriodLabel(start, end),
+		PeriodLabel: periodText(start, end),
 		PeriodText:  periodText(start, end),
 		Summary:     summary,
 		Roads:       roadStates,
@@ -231,5 +260,61 @@ func periodText(start, end string) string {
 	if start == "00:00" && end == "24:00" {
 		return "全天"
 	}
+	// 起止钟点相同 = 跨日周期（18:00 → 次日 18:00），写成「18:00 至次日 18:00」才不歧义
+	if core.ToMinutes(end) <= core.ToMinutes(start) {
+		return start + " 至次日 " + end
+	}
 	return start + "–" + end
+}
+
+// roadSliceOf 该单在这条路段上的里程段与车辆点位。
+//
+// 占道位置在每段路上有各自的起止里程，车辆点位也挂在具体路段上；总图抽屉按路段
+// 展示卡片，所以这里只切出这条路段的那一份，前端直接按「路段 + 车辆行」渲染。
+// 老单据的车辆没有绑定路段（FeatureID 为空）：与列表/详情页同一套回退——落到第一段
+// （SortNo=0）上，且只在这条路上没有任何车辆绑定时生效，避免同一台车在几条路上重复。
+func roadSliceOf(app *core.Application, featureID string) (core.ApplicationSegment, []core.RoadStopVO) {
+	var segment core.ApplicationSegment
+	for _, item := range app.Segments {
+		if item.FeatureID == featureID {
+			segment = item
+			break
+		}
+	}
+	bound := 0
+	for _, vehicle := range app.Vehicles {
+		if vehicle.FeatureID == featureID {
+			bound++
+		}
+	}
+	stops := make([]core.RoadStopVO, 0, len(app.Vehicles))
+	for _, vehicle := range app.Vehicles {
+		target := vehicle.FeatureID == featureID
+		if !target && vehicle.FeatureID == "" && bound == 0 && segment.SortNo == 0 {
+			target = true
+		}
+		if !target {
+			continue
+		}
+		start, end := app.StartTime, app.EndTime
+		if vehicle.StartTime != nil && strings.TrimSpace(*vehicle.StartTime) != "" {
+			start = *vehicle.StartTime
+		}
+		if vehicle.EndTime != nil && strings.TrimSpace(*vehicle.EndTime) != "" {
+			end = *vehicle.EndTime
+		}
+		occupyType := segment.OccupyType
+		if vehicle.OccupyType != nil {
+			occupyType = *vehicle.OccupyType
+		}
+		stops = append(stops, core.RoadStopVO{
+			Type:       vehicle.VehicleType,
+			Count:      vehicle.Quantity,
+			AtM:        vehicle.AtM,
+			StartTime:  start,
+			EndTime:    end,
+			OccupyType: string(occupyType),
+		})
+	}
+	return segment, stops
 }

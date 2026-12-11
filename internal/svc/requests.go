@@ -90,6 +90,27 @@ type ManagerEditApproveRequest struct {
 	AdjustNote string `json:"adjustNote"`
 }
 
+// ManagerEditRequest 场保部「编辑本单」。
+//
+// Scope 为空 = 详情页的完整编辑（时段、类型、车辆都能改）；
+// Scope=MAP = 从占道总图气泡进来的改单，只允许改占道位置、申请原因、安全措施，
+// 其余字段一律按库中原值落库，状态不变（见 ApplicationService.ManagerEdit）。
+type ManagerEditRequest struct {
+	ApplicationSaveRequest
+	Scope string `json:"scope"`
+}
+
+// EditScopeMap 总图改单的作用域标识。
+const EditScopeMap = "MAP"
+
+// ApproveBatchRequest 一键审批：按日期 + 时段把待审批单据一次批完。
+type ApproveBatchRequest struct {
+	Date      string `json:"date"`
+	StartTime string `json:"startTime"`
+	EndTime   string `json:"endTime"`
+	Opinion   string `json:"opinion"`
+}
+
 type ApprovalRequest struct {
 	Opinion string `json:"opinion"`
 }

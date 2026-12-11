@@ -75,6 +75,8 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("POST /api/applications/{id}/approve-with-edit",
 		requireRole(core.RoleManager, a.approveWithEdit))
 	mux.HandleFunc("PUT /api/applications/{id}/manager-edit", requireRole(core.RoleManager, a.managerEdit))
+	// 总图「一键审批」：场保部专属（片区经理页面上没有这个入口）
+	mux.HandleFunc("POST /api/applications/approve-batch", requireRole(core.RoleManager, a.approveBatch))
 	mux.HandleFunc("POST /api/applications/{id}/cancel", requireRole(core.RoleManager, a.cancelApplication))
 
 	/* ------------------------------- 现场投诉 ------------------------------- */
@@ -531,17 +533,38 @@ func (a *App) managerEdit(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var req svc.ApplicationSaveRequest
+	var req svc.ManagerEditRequest
 	if err := decodeBody(r, &req, false); err != nil {
 		badRequest(w, r)
 		return
 	}
-	if fieldErrors := svc.ValidateApplicationSave(&req); len(fieldErrors) > 0 {
+	if fieldErrors := svc.ValidateApplicationSave(&req.ApplicationSaveRequest); len(fieldErrors) > 0 {
 		validationFailed(w, r, fieldErrors)
 		return
 	}
 	handle(w, r, func() (any, error) {
 		return a.Apps.ManagerEdit(r.Context(), id, &req, principal)
+	})
+}
+
+// approveBatch 一键审批（占道总图）：按日期 + 时段把待审批单据一次批完，仅场保部。
+func (a *App) approveBatch(w http.ResponseWriter, r *http.Request) {
+	principal := requirePrincipal(w, r)
+	if principal == nil {
+		return
+	}
+	var req svc.ApproveBatchRequest
+	if err := decodeBody(r, &req, true); err != nil {
+		badRequest(w, r)
+		return
+	}
+	date, err := core.ParseDate(req.Date)
+	if err != nil {
+		badRequest(w, r)
+		return
+	}
+	handle(w, r, func() (any, error) {
+		return a.Apps.ApproveBatch(r.Context(), date, req.StartTime, req.EndTime, req.Opinion, principal)
 	})
 }
 

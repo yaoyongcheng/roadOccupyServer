@@ -7,30 +7,6 @@ import (
 	"roadoccupy.local/server/internal/core"
 )
 
-// slotInstant 把 yyyy-MM-dd + HH:mm 合成绝对时刻；"24:00" 落在次日零点。
-func slotInstant(date, hm string) time.Time {
-	base, err := time.Parse("2006-01-02", strings.TrimSpace(date))
-	if err != nil {
-		return time.Time{}
-	}
-	return base.Add(time.Duration(core.ToMinutes(hm)) * time.Minute)
-}
-
-// vehicleInstant 把车辆时刻落到跨日窗口的正确一天上。
-//
-// 窗口可能是「当日 18:00 → 次日 18:00」：早于窗口起点的时刻属于次日；
-// 终点侧用 asEnd，起点本身也算次日（否则次日 18:00 会被算回当日 18:00）。
-func vehicleInstant(date, endDate, windowStart, hm string, asEnd bool) time.Time {
-	if strings.TrimSpace(endDate) == "" {
-		return slotInstant(date, hm)
-	}
-	minutes, startMinutes := core.ToMinutes(hm), core.ToMinutes(windowStart)
-	if minutes < startMinutes || (asEnd && minutes == startMinutes) {
-		return slotInstant(endDate, hm)
-	}
-	return slotInstant(date, hm)
-}
-
 // nextDate 返回某日期的次日，格式 yyyy-MM-dd。
 func nextDate(date core.Date) core.Date {
 	parsed, err := time.Parse("2006-01-02", string(date))

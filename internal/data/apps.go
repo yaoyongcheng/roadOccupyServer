@@ -88,14 +88,20 @@ func buildAppWhere(filter AppFilter) (string, []any) {
 	return " where " + strings.Join(clauses, " and "), args
 }
 
+// orderBy 返回列表排序子句。
+//
+// 每个排序都必须带唯一键兜底（a.id）：列表是 offset 分页，若排序键存在并列
+// （updated_at 精确到秒，同批提交的单据几乎同时刻），MySQL 在两次查询里给出
+// 的并列行顺序并不保证一致，翻页就会「上一页的最后一条 = 下一页的第一条」，
+// 前端去重后条数比 total 少一条。
 func orderBy(sort string) string {
 	switch strings.ToUpper(strings.TrimSpace(sort)) {
 	case "SUBMIT_ASC":
-		return " order by a.submitted_at asc"
+		return " order by a.submitted_at asc, a.id asc"
 	case "APPLY_DATE_ASC":
-		return " order by a.apply_date asc, a.start_time asc"
+		return " order by a.apply_date asc, a.start_time asc, a.id asc"
 	default:
-		return " order by a.updated_at desc"
+		return " order by a.updated_at desc, a.id desc"
 	}
 }
 
@@ -226,20 +232,29 @@ func FindAllApplications(ctx context.Context, ex Ex, filter AppFilter) ([]*core.
 
 // FindApplicationsByDateAndStatuses 冲突判定的候选池。
 func FindApplicationsByDateAndStatuses(ctx context.Context, ex Ex, date core.Date, statuses []core.AppStatus) ([]*core.Application, error) {
+	return FindApplicationsByDateSpanAndStatuses(ctx, ex, date, date, statuses)
+}
+
+// FindApplicationsByDateSpanAndStatuses 跨日时段的候选池：只要单据的申请区间与 [from, to] 有交集就取。
+//
+// 总图的申请时段是「当日 18:00 → 次日 18:00」，只看当天会漏掉结束日落在次日的单据；
+// 反过来只看次日又会漏掉申请日在当天的周期单，所以按区间取。
+func FindApplicationsByDateSpanAndStatuses(ctx context.Context, ex Ex, from, to core.Date, statuses []core.AppStatus) ([]*core.Application, error) {
 	if len(statuses) == 0 {
 		return []*core.Application{}, nil
 	}
 	placeholders := make([]string, 0, len(statuses))
-	args := []any{string(date)}
+	args := []any{string(to), string(from)}
 	for _, status := range statuses {
 		placeholders = append(placeholders, "?")
 		args = append(args, string(status))
 	}
-	// 跨日单据（申请日期在昨天、结束日期在今天）也要进候选池，否则隔天冲突判不出来。
+	// 「这一段被占用」的单据都要进候选池：申请日期不晚于区间末、结束日期（缺省视为申请当天）不早于区间初。
+	// 不能写成 apply_date = 当天 or apply_end_date = 当天 —— 跨度超过两天时，
+	// 中间那几天两个字段都不等于当天，单据会整张漏出池子，冲突就判不出来。
 	query := "select " + applicationColumns +
-		" from occupy_application a where (a.apply_date = ? or a.apply_end_date = ?) and a.status in (" +
+		" from occupy_application a where a.apply_date <= ? and coalesce(a.apply_end_date, a.apply_date) >= ? and a.status in (" +
 		strings.Join(placeholders, ", ") + ")"
-	args = append([]any{string(date), string(date)}, args[1:]...)
 	rows, err := ex.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err

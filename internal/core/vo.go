@@ -318,6 +318,17 @@ type MapSnapshotVO struct {
 	PictureBytes    *int       `json:"pictureBytes,omitempty"`
 }
 
+// RoadStopVO 该单在这条路段上的一台车（型号 / 数量 / 里程 / 自己的时段 / 幅度）。
+// 总图抽屉的卡片按「路段 + 车辆行」渲染，与申请列表、详情页同一套版式。
+type RoadStopVO struct {
+	Type       string `json:"type"`
+	Count      int    `json:"count"`
+	AtM        *int   `json:"atM,omitempty"`
+	StartTime  string `json:"startTime"`
+	EndTime    string `json:"endTime"`
+	OccupyType string `json:"occupyType"`
+}
+
 type RoadApplicationVO struct {
 	ID            int64    `json:"id"`
 	Code          string   `json:"code"`
@@ -325,13 +336,23 @@ type RoadApplicationVO struct {
 	Contact       string   `json:"contact"`
 	Phone         string   `json:"phone"`
 	Purpose       string   `json:"purpose"`
+	Reason        string   `json:"reason"`
 	OccupyType    string   `json:"occupyType"`
 	OccupyText    string   `json:"occupyText"`
 	Time          string   `json:"time"`
 	Vehicles      []string `json:"vehicles"`
-	Status        string   `json:"status"`
-	StatusLabel   string   `json:"statusLabel"`
-	Conflict      bool     `json:"conflict"`
+	// 单据自己的申请时段（周期起点 → 结束日）：前端不能再按钟点反推，
+	// 老单据 ApplyDate 存的是占道当天、09:00 这类钟点会把日期算错一天。
+	ApplyDate    Date  `json:"applyDate"`
+	ApplyEndDate *Date `json:"applyEndDate,omitempty"`
+	// 路段在这条路上的里程段与该路段上的车辆点位
+	RangeMode   string       `json:"rangeMode"`
+	StartM      int          `json:"startM"`
+	EndM        int          `json:"endM"`
+	Stops       []RoadStopVO `json:"stops"`
+	Status      string       `json:"status"`
+	StatusLabel string       `json:"statusLabel"`
+	Conflict    bool         `json:"conflict"`
 }
 
 type RoadStateVO struct {
@@ -344,11 +365,28 @@ type RoadStateVO struct {
 	Applications []RoadApplicationVO `json:"applications"`
 }
 
+// ApproveBatchVO 一键审批结果：批成功的张数 + 逐张失败原因（某张失败不影响其它）。
+type ApproveBatchVO struct {
+	Approved int                     `json:"approved"`
+	Failed   []ApproveBatchFailureVO `json:"failed"`
+}
+
+type ApproveBatchFailureVO struct {
+	ID      int64  `json:"id"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
 type OverviewSummaryVO struct {
 	Total    int `json:"total"`
 	Full     int `json:"full"`
 	Half     int `json:"half"`
 	Conflict int `json:"conflict"`
+	// Pending / SitePending 是「待审批」的两段：Pending 还没到片区经理环节、
+	// SitePending 已到片区经理环节。总图只画预审批与已审批的点位，
+	// 这两个数只用于「一键审批」提示本时段还有几张没批。
+	Pending     int `json:"pending"`
+	SitePending int `json:"sitePending"`
 }
 
 type OverviewVO struct {

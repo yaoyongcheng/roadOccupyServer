@@ -505,25 +505,123 @@ func (s *ApplicationService) ApproveWithEdit(ctx context.Context, id int64, req 
 	}, true, conflictsNone)
 }
 
+// ApproveBatch 一键审批：把某个日期 + 时段内还在待审批的单据一次批完（仅场保部）。
+//
+// 与逐张 Approve 的区别只有一个：还在片区经理环节（PENDING）的单，由场保部
+// 一并把片区经理节点记为通过——这是设计稿「一键审批」的既定口径（确认弹层
+// 明写「片区经理和场保部两个节点都会记为通过」）。任一张失败不影响其它，
+// 结果里逐张回报，前端按成功张数给提示。
+func (s *ApplicationService) ApproveBatch(ctx context.Context, date core.Date, startTime, endTime, opinion string,
+	user *core.Principal) (core.ApproveBatchVO, error) {
+	if !user.IsManager() {
+		return core.ApproveBatchVO{}, core.Forbidden("只有场保部可以一键审批")
+	}
+	start, end := "00:00", "24:00"
+	if !isBlank(startTime) {
+		start = strings.TrimSpace(startTime)
+	}
+	if !isBlank(endTime) {
+		end = strings.TrimSpace(endTime)
+	}
+	if !core.IsValidTime(start) || !core.IsValidEndTime(end) || core.ToMinutes(end) < core.ToMinutes(start) {
+		return core.ApproveBatchVO{}, core.Invalid("时段格式应为 HH:mm（起止相同表示跨日周期）")
+	}
+	effective := date
+	if effective.IsZero() {
+		effective = core.DateOf(time.Now())
+	}
+	// 跨日周期（18:00 → 次日 18:00）的结束日也留在候选池里
+	period, _ := core.PeriodWindow(effective, start, end)
+	endDate := core.DateOf(period.End)
+
+	var pending []*core.Application
+	if err := s.store.Read(ctx, func(ex data.Ex) error {
+		loaded, err := data.FindApplicationsByDateSpanAndStatuses(ctx, ex, effective, endDate,
+			[]core.AppStatus{core.StatusPending, core.StatusSitePending})
+		if err != nil {
+			return err
+		}
+		for _, app := range loaded {
+			// 与总图同口径：按占道时间与本时段是否重叠取单，避免把当天别的时段也批掉
+			if app.OccupiesPeriod(effective, start, end) {
+				pending = append(pending, app)
+			}
+		}
+		return nil
+	}); err != nil {
+		return core.ApproveBatchVO{}, err
+	}
+
+	text := "同意"
+	if !isBlank(opinion) {
+		text = strings.TrimSpace(opinion)
+	}
+	result := core.ApproveBatchVO{Failed: make([]core.ApproveBatchFailureVO, 0)}
+	for _, item := range pending {
+		_, err := s.simpleTransition(ctx, item.ID, user, func(app *core.Application, now time.Time) error {
+			switch app.Status {
+			case core.StatusPending:
+				fillAreaApproval(app, user, now, core.ActionApprove, text)
+				app.History = append(app.History, historyEntry("片区经理通过（一键审批）", user, nil, now))
+			case core.StatusSitePending:
+				// 已在片区经理环节之后，只补场保部这一节点
+			default:
+				return core.State("只有待审批的申请可以一键审批")
+			}
+			app.Status = core.StatusApproved
+			app.UpdatedAt = core.Timestamp{Time: now}
+			fillApproval(app, user, now, core.ActionApprove, text, nil)
+			app.History = append(app.History, historyEntry("场保部通过（一键审批）", user, nil, now))
+			return nil
+		}, false, conflictsNone)
+		if err != nil {
+			failure := core.ApproveBatchFailureVO{ID: item.ID, Code: "INTERNAL_ERROR", Message: "审批失败"}
+			if apiErr, ok := err.(*core.ApiError); ok {
+				failure.Code = apiErr.Code.Code
+				failure.Message = apiErr.Message
+			}
+			result.Failed = append(result.Failed, failure)
+			continue
+		}
+		result.Approved++
+	}
+	return result, nil
+}
+
 // ManagerEdit 编辑本单（保存修改，不改变审批状态）。
-func (s *ApplicationService) ManagerEdit(ctx context.Context, id int64, req *ApplicationSaveRequest,
+//
+// scope=MAP（从占道总图气泡进来）时只有路段位置、申请原因、安全措施生效：
+// 单位、联系人、电话、用途、日期时段、占道类型、车辆、备注一律按库中原值回填，
+// 客户端即使传了别的值也会被忽略——这条入口不能改审批依据，更不能改状态。
+func (s *ApplicationService) ManagerEdit(ctx context.Context, id int64, req *ManagerEditRequest,
 	user *core.Principal) (core.ApplicationDetailVO, error) {
+	restricted := strings.EqualFold(strings.TrimSpace(req.Scope), EditScopeMap)
 	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
 		if app.Status != core.StatusPending && app.Status != core.StatusSitePending &&
 			app.Status != core.StatusApproved {
 			return core.State("只有待审批或已审批的申请可以编辑")
 		}
-		if err := s.validate(ctx, req, user); err != nil {
+		if restricted {
+			lockMapScopedFields(app, &req.ApplicationSaveRequest)
+		}
+		// 改单不改日期：跳过「申请时段是否还开放」这条只对新建/重提有意义的校验
+		dateChanged := strings.TrimSpace(req.ApplyDate) != app.ApplyDate.String()
+		// 总图改单的车辆由 lockMapScopedFields 回填，绑不绑路段不是客户端能决定的，不强制
+		if err := s.validateBody(ctx, &req.ApplicationSaveRequest, user, dateChanged, !restricted); err != nil {
 			return err
 		}
-		changes, err := s.diff(ctx, app, req)
+		changes, err := s.diff(ctx, app, &req.ApplicationSaveRequest)
 		if err != nil {
 			return err
 		}
-		if err := s.applyFields(ctx, app, req, now); err != nil {
+		if err := s.applyFields(ctx, app, &req.ApplicationSaveRequest, now); err != nil {
 			return err
 		}
-		app.History = append(app.History, historyEntry("修改单据", user, changes, now))
+		action := "修改单据"
+		if restricted {
+			action = "总图修改占道位置"
+		}
+		app.History = append(app.History, historyEntry(action, user, changes, now))
 		return nil
 	}, true, conflictsIfOpen)
 }
@@ -793,6 +891,21 @@ func (s *ApplicationService) replaceChildren(ctx context.Context, ex data.Ex, ap
 			vehicle.SegmentID = &value
 		}
 	}
+	/*
+	 * 单路段单据直接把没绑路段的车挂到这条路上：featureId 为空的老数据（改单前就空着、
+	 * 或总图改单从库里回填的）在保存时顺手补上 segment_id，库里的数据就自愈了，
+	 * 不用等下一次重新录单。多条路段无法推断归属，保持原样（由 validateBody 拦截新写入）。
+	 */
+	if len(app.Segments) == 1 {
+		only := app.Segments[0].ID
+		for index := range app.Vehicles {
+			vehicle := &app.Vehicles[index]
+			if vehicle.SegmentID == nil && only != 0 {
+				value := only
+				vehicle.SegmentID = &value
+			}
+		}
+	}
 	if err := data.ReplaceVehicles(ctx, ex, app.ID, app.Vehicles); err != nil {
 		return err
 	}
@@ -923,6 +1036,18 @@ func (s *ApplicationService) toSummaries(ctx context.Context, user *core.Princip
 /* -------------------------------- 校验与写入 -------------------------------- */
 
 func (s *ApplicationService) validate(ctx context.Context, req *ApplicationSaveRequest, user *core.Principal) error {
+	return s.validateBody(ctx, req, user, true, true)
+}
+
+// validateBody checkDateWindow 为 false 时不校验「申请时段是否还开放」：
+// 改单（尤其是已审批的历史单据）本来就不改日期，那条窗口规则只对新建/重提有意义，
+// 否则总图上一点「修改占道」就会被「申请时段已关闭」挡住。
+//
+// enforceVehicleBinding 为 false 时不要求「车辆必须绑到占道路段」：
+// 总图改单（scope=MAP）的车辆由服务端按库中原值回填，客户端没有选择权，
+// 老单据可能本来就是空的 segment_id，硬拦会让这类单据彻底改不动。
+func (s *ApplicationService) validateBody(ctx context.Context, req *ApplicationSaveRequest, user *core.Principal,
+	checkDateWindow bool, enforceVehicleBinding bool) error {
 	if !core.IsValidPurpose(req.Purpose) {
 		return core.Invalid("用途不在可选范围内")
 	}
@@ -935,8 +1060,10 @@ func (s *ApplicationService) validate(ctx context.Context, req *ApplicationSaveR
 	}
 	// 申请周期校验与前端 shiftDateIssue 同口径：18:00 前「昨天的周期」仍在可申请范围内
 	// （结束日 16:00 关闭），18:00 之后只能从今天起选；未来日期不做上限，沿用既有宽松策略。
-	if issue := shiftDateIssue(applyDate, time.Now()); issue != "" {
-		return core.Invalid(issue)
+	if checkDateWindow {
+		if issue := shiftDateIssue(applyDate, time.Now()); issue != "" {
+			return core.Invalid(issue)
+		}
 	}
 	// 时段校验：跨日单据（applyEndDate 非空）必须是次日结束；
 	// 同日单据沿用原来的「结束时间必须晚于开始时间」。
@@ -955,10 +1082,10 @@ func (s *ApplicationService) validate(ctx context.Context, req *ApplicationSaveR
 	} else if core.ToMinutes(req.EndTime) <= core.ToMinutes(req.StartTime) {
 		return core.Invalid("结束时间必须晚于开始时间")
 	}
-	slotStart := slotInstant(string(applyDate), req.StartTime)
-	slotEnd := slotInstant(string(applyDate), req.EndTime)
+	slotStart := core.SlotInstant(string(applyDate), req.StartTime)
+	slotEnd := core.SlotInstant(string(applyDate), req.EndTime)
 	if endDate != "" {
-		slotEnd = slotInstant(endDate, req.EndTime)
+		slotEnd = core.SlotInstant(endDate, req.EndTime)
 	}
 	if !slotEnd.After(slotStart) {
 		return core.Invalid("结束时间必须晚于开始时间")
@@ -977,7 +1104,8 @@ func (s *ApplicationService) validate(ctx context.Context, req *ApplicationSaveR
 		}
 		segmentRoads[req.Segments[index].FeatureID] = road
 	}
-	for _, vehicle := range req.Vehicles {
+	for index := range req.Vehicles {
+		vehicle := &req.Vehicles[index]
 		if isBlank(vehicle.Type) {
 			continue
 		}
@@ -992,6 +1120,20 @@ func (s *ApplicationService) validate(ctx context.Context, req *ApplicationSaveR
 				return core.Invalid("车辆所属路段不在本单的占道路段内")
 			}
 			road = found
+		}
+		/*
+		 * 选了路段就必须把车绑到其中一条：
+		 * occupy_vehicle.segment_id 空着落库，详情/总图只能退化成灰色「路段占道」，
+		 * 车辆信息在审批时等于丢了。只有一条路段时归属唯一，直接补上；
+		 * 多条路段又没说明是哪条，只能拒绝，让客户端把话说清楚。
+		 */
+		if featureID == "" && len(req.Segments) == 1 {
+			featureID = req.Segments[0].FeatureID
+			vehicle.FeatureID = featureID
+			road = segmentRoads[featureID]
+		}
+		if featureID == "" && enforceVehicleBinding {
+			return core.Invalid("请把车辆绑定到占道道路")
 		}
 		occupyText := strings.TrimSpace(vehicle.OccupyType)
 		if occupyText != "" {
@@ -1014,8 +1156,8 @@ func (s *ApplicationService) validate(ctx context.Context, req *ApplicationSaveR
 			if startTime == "" || endTime == "" {
 				return core.Invalid("车辆占道时段需要同时填写开始与结束时间")
 			}
-			startInstant := vehicleInstant(string(applyDate), endDate, req.StartTime, startTime, false)
-			endInstant := vehicleInstant(string(applyDate), endDate, req.StartTime, endTime, true)
+			startInstant := core.VehicleInstant(string(applyDate), endDate, req.StartTime, startTime, false)
+			endInstant := core.VehicleInstant(string(applyDate), endDate, req.StartTime, endTime, true)
 			if !endInstant.After(startInstant) {
 				return core.Invalid("车辆占道结束时间要晚于开始时间")
 			}
@@ -1401,6 +1543,56 @@ func approveStage(app *core.Application, user *core.Principal) (core.AppStatus, 
 		return core.StatusApproved, nil
 	}
 	return "", core.Forbidden("无权审批")
+}
+
+// lockMapScopedFields 把「总图改单」不允许改的字段回填成库里的原值。
+//
+// 允许改的只有三样：Segments（占道位置与幅度）、Reason（申请原因）、Safety（安全措施）。
+// 单位、联系人、电话、用途、申请日期与时段、占道类型、车辆、备注一律锁定，
+// 这样这条入口既改不动审批依据，也改不动单据状态。
+func lockMapScopedFields(app *core.Application, req *ApplicationSaveRequest) {
+	req.ApplicantUnit = app.ApplicantUnit
+	req.Contact = app.Contact
+	req.Phone = app.Phone
+	req.Purpose = app.Purpose
+	req.ApplyDate = app.ApplyDate.String()
+	req.ApplyEndDate = ""
+	if app.ApplyEndDate != nil && !app.ApplyEndDate.IsZero() {
+		req.ApplyEndDate = app.ApplyEndDate.String()
+	}
+	req.StartTime = app.StartTime
+	req.EndTime = app.EndTime
+	req.DefaultOccupy = string(app.DefaultOccupy)
+	if app.Remark == nil {
+		req.Remark = nil
+	} else {
+		remark := *app.Remark
+		req.Remark = &remark
+	}
+	vehicles := make([]VehicleRequest, 0, len(app.Vehicles))
+	for _, vehicle := range app.Vehicles {
+		count := FlexInt(vehicle.Quantity)
+		item := VehicleRequest{Type: vehicle.VehicleType, Count: &count, FeatureID: vehicle.FeatureID}
+		if vehicle.Note != nil {
+			note := *vehicle.Note
+			item.Note = &note
+		}
+		if vehicle.StartTime != nil {
+			item.StartTime = *vehicle.StartTime
+		}
+		if vehicle.EndTime != nil {
+			item.EndTime = *vehicle.EndTime
+		}
+		if vehicle.OccupyType != nil {
+			item.OccupyType = string(*vehicle.OccupyType)
+		}
+		if vehicle.AtM != nil {
+			at := FlexInt(*vehicle.AtM)
+			item.AtM = &at
+		}
+		vehicles = append(vehicles, item)
+	}
+	req.Vehicles = vehicles
 }
 
 func clearApproval(app *core.Application) {
