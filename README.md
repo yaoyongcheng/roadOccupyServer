@@ -20,10 +20,10 @@
 | 模块 | 能力 |
 | --- | --- |
 | 认证 | 账号密码登录、JWT 访问令牌（**30 天**）、刷新令牌轮换（30 天）、登出吊销；除登录/登出/刷新外所有业务接口强制校验令牌 |
-| 占道申请 | 新建 / 存草稿 / 提交 / 修改 / 撤回 / 重提、列表筛选与分页、详情、冲突命中 |
-| 审批（管理端） | 通过 / 驳回 / 修改后通过（留调整说明）/ 编辑不改状态 / 取消占道 / 现场补录 |
+| 占道申请 | 新建 / 存草稿 / 提交 / 修改 / 撤回 / 已驳回一键新建、列表筛选与分页、详情、冲突命中 |
+| 审批（管理端） | 通过 / 驳回 / 编辑不改状态 / 取消占道 / 一键审批（只终审预审批）/ 现场补录 |
 | 冲突 | 同日 + 路段交集 + 重叠 ≥30 分钟判定，分「严重 / 一般」，按路段分组 |
-| 协调会 | 次日冲突视图、保留原单、一键确认生成次日占道总图（含强制确认） |
+| 冲突处理 | 同日路段冲突分组（严重 / 一般）、「保留原单」批量处置 |
 | 总图 | 平面图要素（25 条道路 + 底图 SVG）、按日期时段着色（全幅 / 半幅 / 冲突 / 空闲） |
 | 投诉 | 劳务提交（含照片）、列表与详情、管理员回复（仅一次） |
 | 其它 | 个人资料、字典常量、健康检查、统一响应与错误码、traceId 日志 |
@@ -44,7 +44,7 @@ roadOccupyServer/                 # 后端工程根目录（独立于前端）
 │   ├── config/                   # 环境变量式配置（与原 yml 同名同默认值）
 │   ├── core/                     # 领域层：实体、枚举、出参 VO、错误码、格式化、冲突
 │   ├── data/                     # 持久层：手写 SQL、事务封装、逐表 DAO
-│   ├── svc/                      # 业务层：申请/审批/冲突/协调会/投诉/地图/快照/凭据/认证
+│   ├── svc/                      # 业务层：申请/审批/冲突/投诉/地图/快照/凭据/认证
 │   └── web/                      # 接入层：路由、中间件、响应、actuator、Swagger
 ├── db/
 │   ├── migration/                # 建表与种子脚本（原 Flyway 脚本，供首次部署手工执行）
@@ -242,22 +242,20 @@ mysql -uroot -p -e "DROP DATABASE road_occupy; CREATE DATABASE road_occupy DEFAU
 | POST | `/api/applications` | LABOR | 新建（存草稿 / 提交） |
 | POST | `/api/applications/manager-create` | MANAGER | 现场补录 |
 | GET | `/api/applications/{id}` | 登录 | 详情 |
-| PUT | `/api/applications/{id}` | LABOR | 改草稿 / 驳回后改并重提 |
-| POST | `/api/applications/{id}/submit` | LABOR | 提交 / 重提 |
+| PUT | `/api/applications/{id}` | LABOR | 改草稿（驳回单只读） |
+| POST | `/api/applications/{id}/submit` | LABOR | 提交草稿 |
 | POST | `/api/applications/{id}/withdraw` | LABOR | 撤回 |
 | GET | `/api/applications/{id}/conflicts` | 登录 | 本单冲突命中 |
 | POST | `/api/applications/{id}/complaints` | LABOR | 提交投诉 |
 | POST | `/api/applications/{id}/approve` | MANAGER | 通过 |
 | POST | `/api/applications/{id}/reject` | MANAGER | 驳回 |
-| POST | `/api/applications/{id}/approve-with-edit` | MANAGER | 修改后通过 |
 | PUT | `/api/applications/{id}/manager-edit` | MANAGER | 编辑不改状态 |
 | POST | `/api/applications/{id}/cancel` | MANAGER | 取消占道 |
+| POST | `/api/applications/approve-batch` | MANAGER | 一键审批（只终审 SITE_PENDING） |
 | GET | `/api/workbench/summary` | MANAGER | 工作台指标 |
 | GET | `/api/conflicts` | 登录 | 冲突分组（默认明日） |
 | GET | `/api/conflicts/{featureId}` | 登录 | 单路段冲突组 |
 | POST | `/api/conflicts/resolve` | MANAGER | 保留原单，其余驳回 |
-| GET | `/api/meetings/{date}` | 登录 | 协调会视图 |
-| POST | `/api/meetings/{date}/confirm` | MANAGER | 确认并生成次日总图 |
 | GET | `/api/complaints` | 登录 | 投诉列表 |
 | GET | `/api/complaints/{id}` | 登录 | 投诉详情 |
 | POST | `/api/complaints/{id}/reply` | MANAGER | 回复投诉 |
@@ -292,9 +290,10 @@ curl -s -H "Authorization: Bearer $M" $BASE/api/conflicts | jq_get "['data'][0][
 curl -s -H "Authorization: Bearer $M" "$BASE/api/map/overview?date=$(date -d tomorrow +%F)" \
   | jq_get "['data']['summary']"
 
-# 协调会强制确认
-curl -s -X POST "$BASE/api/meetings/$(date -d tomorrow +%F)/confirm" \
-  -H "Authorization: Bearer $M" -H "Content-Type: application/json" -d '{"force":true}'
+# 总图一键审批（只终审预审批单据）
+curl -s -X POST "$BASE/api/applications/approve-batch" \
+  -H "Authorization: Bearer $M" -H "Content-Type: application/json" \
+  -d '{"date":"'$(date -d tomorrow +%F)'","startTime":"18:00","endTime":"18:00","opinion":"同意"}'
 ```
 
 ---
@@ -305,8 +304,8 @@ curl -s -X POST "$BASE/api/meetings/$(date -d tomorrow +%F)/confirm" \
 2. 提交时**一次只能选一段路**（草稿最多 3 段），占道范围 **≥10m**，不得超出道路全长。
 3. `allowHalf=false` 的 5 条道路（`hNw`/`hNm`/`hNe`/`hSw`/`hSe`）**只能全幅**。
 4. **冲突**：同日 + 路段有交集 + 时间重叠 ≥30 分钟 + 双方 `PENDING/APPROVED`；双方均全幅为「严重」，否则「一般」。
-5. 冲突**不阻断提交**，只在详情提示、管理端列表标红置顶，最终由协调会裁决。
-6. 状态机（只有五种）：`DRAFT → PENDING → SITE_PENDING → APPROVED`；`PENDING → DRAFT`（撤回）、`→ REJECTED`（驳回）；`REJECTED → PENDING`（重提）；`PENDING|SITE_PENDING|APPROVED → REJECTED`（取消，`action=CANCEL`）。列表「全部」= 五种状态之和。
+5. 冲突**不阻断提交**，只在详情提示、管理端列表标红置顶，最终由场保部在审批时裁决（可用「保留原单」批量处置）。
+6. 状态机（只有五种）：`DRAFT → PENDING → SITE_PENDING → APPROVED`；`PENDING → DRAFT`（撤回）、`→ REJECTED`（驳回）；`REJECTED` 为终态（再申请走「一键新建」生成新单）；`PENDING|SITE_PENDING|APPROVED → REJECTED`（取消，`action=CANCEL`）。列表「全部」= 五种状态之和。
 7. 单号 `ZD-yyyyMMdd-001`，按日流水、行级锁取号，重复导入数据也不会重号。
 8. 占道时段结束后单据仍为 `APPROVED`，不再派生「已完成」状态；是否过时由前端按 `apply_date + start_time/end_time` 判断。
 
@@ -326,7 +325,6 @@ curl -s -X POST "$BASE/api/meetings/$(date -d tomorrow +%F)/confirm" \
 | 启动即退出并打印 `JWT_SECRET` 相关提示 | 密钥长度 <32 字节，换一个更长的 |
 | 审批报 `STATE_CONFLICT 只有待审批的申请可以审批` | 单据不是 `PENDING`（草稿/已通过/已驳回都不能审批） |
 | 提交次日申请报 `400 劳务端仅可申请次日` | `applyDate` 必须等于明天 |
-| `409 CONFLICT_EXISTS` | 协调会仍有冲突，前端二次确认后带 `{"force":true}` 再调 |
 | 中文乱码 | 库/表需 `utf8mb4`；客户端加 `--default-character-set=utf8mb4` |
 | 单号重复 | 手工导入过数据但未同步 `business_sequence` |
 | 端口占用 | 设置 `SERVER_PORT=9090` |

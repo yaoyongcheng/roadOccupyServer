@@ -107,19 +107,25 @@ func mergePools(groups ...[]*core.Application) []*core.Application {
 	return merged
 }
 
-// slotTextOf 已保存单据的时段文案，跨日时带上日期。
+// slotTextOf 已保存单据的时段文案。
+//
+// 用核心层的 OccupySpanText：把起止钟点按「某日 18:00 → 次日 18:00」的周期折算到
+// 真实日期。之前直接拿 ApplyDate 拼 StartTime，跨日单据（ApplyDate 是周期起点）
+// 会把占道日写成前一天，处理记录里就出现「2026-12-13 14:25」这种对不上实际的时间。
 func slotTextOf(app *core.Application) string {
-	if app.ApplyEndDate != nil && !app.ApplyEndDate.IsZero() {
-		return string(app.ApplyDate) + " " + app.StartTime + "–" + string(*app.ApplyEndDate) + " " + app.EndTime
-	}
-	return app.StartTime + "–" + app.EndTime
+	return app.OccupySpanText()
 }
 
 // requestSlotText 提交内容的时段文案，与 slotTextOf 同口径，便于差异比较。
 func requestSlotText(req *ApplicationSaveRequest) string {
-	endDate := strings.TrimSpace(req.ApplyEndDate)
-	if endDate != "" {
-		return strings.TrimSpace(req.ApplyDate) + " " + req.StartTime + "–" + endDate + " " + req.EndTime
+	candidate := core.Application{
+		ApplyDate: core.Date(strings.TrimSpace(req.ApplyDate)),
+		StartTime: strings.TrimSpace(req.StartTime),
+		EndTime:   strings.TrimSpace(req.EndTime),
 	}
-	return req.StartTime + "–" + req.EndTime
+	if end := strings.TrimSpace(req.ApplyEndDate); end != "" {
+		parsed := core.Date(end)
+		candidate.ApplyEndDate = &parsed
+	}
+	return candidate.OccupySpanText()
 }

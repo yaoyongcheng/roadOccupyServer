@@ -85,11 +85,6 @@ type ApplicationSaveRequest struct {
 	Submit        bool             `json:"submit"`
 }
 
-type ManagerEditApproveRequest struct {
-	ApplicationSaveRequest
-	AdjustNote string `json:"adjustNote"`
-}
-
 // ManagerEditRequest 场保部「编辑本单」。
 //
 // Scope 为空 = 详情页的完整编辑（时段、类型、车辆都能改）；
@@ -103,7 +98,7 @@ type ManagerEditRequest struct {
 // EditScopeMap 总图改单的作用域标识。
 const EditScopeMap = "MAP"
 
-// ApproveBatchRequest 一键审批：按日期 + 时段把待审批单据一次批完。
+// ApproveBatchRequest 一键审批：按日期 + 时段把「预审批」单据一次终审。
 type ApproveBatchRequest struct {
 	Date      string `json:"date"`
 	StartTime string `json:"startTime"`
@@ -146,10 +141,6 @@ type ProfileUpdateRequest struct {
 
 type ResolveConflictRequest struct {
 	ApplicationIDs []FlexInt64 `json:"applicationIds"`
-}
-
-type MeetingConfirmRequest struct {
-	Force bool `json:"force"`
 }
 
 type CredentialSaveRequest struct {
@@ -259,16 +250,6 @@ func ValidateApplicationSave(req *ApplicationSaveRequest) []FieldError {
 	}
 	if req.Remark != nil && charLen(*req.Remark) > 500 {
 		errors = append(errors, FieldError{Field: "remark", Message: "备注不能超过 500 字"})
-	}
-	return errors
-}
-
-func ValidateManagerEditApprove(req *ManagerEditApproveRequest) []FieldError {
-	errors := ValidateApplicationSave(&req.ApplicationSaveRequest)
-	if isBlank(req.AdjustNote) {
-		errors = append(errors, FieldError{Field: "adjustNote", Message: "请填写调整说明，分包端会看到"})
-	} else if charLen(req.AdjustNote) > 500 {
-		errors = append(errors, FieldError{Field: "adjustNote", Message: "调整说明不能超过 500 字"})
 	}
 	return errors
 }

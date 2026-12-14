@@ -29,8 +29,8 @@ func (r Role) Label() string {
 
 // AppStatus 申请单状态机（只有五种状态，不再有「已完成」之类的派生状态）：
 // DRAFT -> PENDING（待片区经理）-> SITE_PENDING（待场保部）-> APPROVED（终态）；
-// PENDING -> DRAFT（撤回）；PENDING / SITE_PENDING / APPROVED -> REJECTED（驳回 / 取消占道）；
-// REJECTED -> PENDING（修改后重提）。
+// PENDING -> DRAFT（撤回）；PENDING / SITE_PENDING / APPROVED -> REJECTED（驳回 / 取消占道）。
+// REJECTED 是终态：再申请走「一键新建」生成一张新单，驳回单本身不再变状态（也保留了驳回留痕）。
 // 占道时段结束后单据**仍停在 APPROVED**，是否过时看时段，不看状态。
 type AppStatus string
 

@@ -213,21 +213,6 @@ type ConflictGroupVO struct {
 	Applications  []ApplicationSummaryVO `json:"applications"`
 }
 
-type MeetingVO struct {
-	Date          Date              `json:"date"`
-	MeetingWindow string            `json:"meetingWindow"`
-	PendingCount  int64             `json:"pendingCount"`
-	ConflictCount int               `json:"conflictCount"`
-	Groups        []ConflictGroupVO `json:"groups"`
-}
-
-type MeetingResultVO struct {
-	Date          Date   `json:"date"`
-	ApprovedCount int    `json:"approvedCount"`
-	ConflictCount int    `json:"conflictCount"`
-	Message       string `json:"message"`
-}
-
 type EnumOptionVO struct {
 	Value string `json:"value"`
 	Label string `json:"label"`
@@ -383,8 +368,8 @@ type OverviewSummaryVO struct {
 	Half     int `json:"half"`
 	Conflict int `json:"conflict"`
 	// Pending / SitePending 是「待审批」的两段：Pending 还没到片区经理环节、
-	// SitePending 已到片区经理环节。总图只画预审批与已审批的点位，
-	// 这两个数只用于「一键审批」提示本时段还有几张没批。
+	// SitePending 已到片区经理环节。总图只画预审批与已审批的点位；
+	// SitePending 是「一键审批」的待终审张数，Pending 仅随总图返回、不参与批量。
 	Pending     int `json:"pending"`
 	SitePending int `json:"sitePending"`
 }

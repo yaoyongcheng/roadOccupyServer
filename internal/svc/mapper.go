@@ -101,7 +101,7 @@ func (m *ApplicationMapper) ToDetail(ctx context.Context, app *core.Application,
 		Code:              app.Code,
 		Status:            string(app.Status),
 		StatusLabel:       app.Status.Label(),
-		StatusSentence:    statusSentence(app),
+		StatusSentence:    statusSentence(app, user.IsApprover()),
 		Source:            string(app.Source),
 		SourceLabel:       app.Source.Label(),
 		OwnerID:           app.OwnerID,
@@ -280,24 +280,13 @@ func (m *ApplicationMapper) RoadNames(ctx context.Context, app *core.Application
 	return join(names, "、"), nil
 }
 
-// SlotText 时段摘要：同日 12-08 08:00-12:00；跨日 12-08 18:00-12-09 18:00。
+// SlotText 时段摘要：占道钟点折算到真实日期，与详情页「占道时间」同口径。
+// 同日 12-14 14:25–18:00；跨零点 12-13 22:00–12-14 02:00。
 func SlotText(app *core.Application) string {
 	if app.ApplyDate.IsZero() {
 		return ""
 	}
-	raw := string(app.ApplyDate)
-	if len(raw) < 10 {
-		return ""
-	}
-	head := raw[5:7] + "-" + raw[8:10] + " " + app.StartTime
-	if app.ApplyEndDate != nil && !app.ApplyEndDate.IsZero() {
-		endRaw := string(*app.ApplyEndDate)
-		if len(endRaw) >= 10 {
-			head += "-" + endRaw[5:7] + "-" + endRaw[8:10] + " " + app.EndTime
-			return head
-		}
-	}
-	return head + "-" + app.EndTime
+	return app.SlotText()
 }
 
 // Actions 按钮可用状态。
@@ -320,7 +309,12 @@ func Actions(app *core.Application, user *core.Principal) core.ActionFlagsVO {
 	}
 }
 
-func statusSentence(app *core.Application) string {
+// statusSentence 状态提示文案。
+//
+// 已驳回那句分两种读者：申请人看到的是「可以一键新建」（那是他真要点的按钮），
+// 审批人看到的是「申请人可一键新建后重新提交」—— 审批人自己没有这个按钮，
+// 直接对他说「可一键新建」会指向一个点不到的操作。
+func statusSentence(app *core.Application, approver bool) string {
 	switch app.Status {
 	case core.StatusPending:
 		return "待审批，等待片区经理审批"
@@ -332,7 +326,10 @@ func statusSentence(app *core.Application) string {
 		}
 		return "已审批，请按安全措施落实现场"
 	case core.StatusRejected:
-		return "已驳回，可修改后重新提交"
+		if approver {
+			return "已驳回，申请人可一键新建同内容单据后重新提交"
+		}
+		return "已驳回，可一键新建同内容单据"
 	default:
 		return "草稿未提交"
 	}

@@ -173,13 +173,25 @@ func SlotOverlapMinutes(a, b *Application) int {
 	return 0
 }
 
-// SlotText 时段文案：同日 "08:00–18:00"；跨日 "12-08 18:00–12-09 18:00"。
+// SlotText 时段文案：占道钟点折算到真实日期（与 OccupySpanText 同口径），
+// 只去掉年份让列表里更紧凑：同日 "12-14 14:25–18:00"；跨零点 "12-13 22:00–12-14 02:00"。
 func (a *Application) SlotText() string {
-	if a.ApplyEndDate != nil && !a.ApplyEndDate.IsZero() {
-		return shortDate(string(a.ApplyDate)) + " " + a.StartTime + "–" +
-			shortDate(string(*a.ApplyEndDate)) + " " + a.EndTime
+	window, ok := a.OccupyWindow()
+	if !ok {
+		if a.ApplyEndDate != nil && !a.ApplyEndDate.IsZero() {
+			return shortDate(string(a.ApplyDate)) + " " + a.StartTime + "–" +
+				shortDate(string(*a.ApplyEndDate)) + " " + a.EndTime
+		}
+		return PeriodLabel(a.StartTime, a.EndTime)
 	}
-	return PeriodLabel(a.StartTime, a.EndTime)
+	startDate := shortDate(window.Start.Format(DateLayout))
+	endDate := shortDate(window.End.Format(DateLayout))
+	startHM := window.Start.Format("15:04")
+	endHM := window.End.Format("15:04")
+	if startDate == endDate {
+		return startDate + " " + startHM + "–" + endHM
+	}
+	return startDate + " " + startHM + "–" + endDate + " " + endHM
 }
 
 // shortDate 2026-12-08 -> 12-08

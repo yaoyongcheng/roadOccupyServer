@@ -130,8 +130,8 @@ func (s *MapService) Overview(ctx context.Context, date *core.Date, startTime, e
 		}
 	}
 
-	// 总图只画「预审批 / 已审批」的点位：这两档才是定稿的占道结论，
-	// 待审批（片区经理环节与场保环节）不上图，只计数给「一键审批」提示用。
+	// 总图只画「预审批 / 已审批」的点位：这两档才是定稿的占道结论；
+	// 待审批（片区经理环节）不上图，只计数返回，且不参与「一键审批」。
 	summary := core.OverviewSummaryVO{}
 	shown := make([]*core.Application, 0, len(viewApps))
 	for _, app := range viewApps {
@@ -271,8 +271,14 @@ func periodText(start, end string) string {
 //
 // 占道位置在每段路上有各自的起止里程，车辆点位也挂在具体路段上；总图抽屉按路段
 // 展示卡片，所以这里只切出这条路段的那一份，前端直接按「路段 + 车辆行」渲染。
-// 老单据的车辆没有绑定路段（FeatureID 为空）：与列表/详情页同一套回退——落到第一段
-// （SortNo=0）上，且只在这条路上没有任何车辆绑定时生效，避免同一台车在几条路上重复。
+//
+// 车辆归属只看 segment_id：读取数据库时不回填 FeatureID（那只是写入前解析 segment_id 用的），
+// 早先按 FeatureID 判断会一律落空，导致气泡只剩「路段占道」。
+//
+// 旧单据的车辆没有绑定路段（segment_id 为空）＝整单车辆：它在这条单的**每条路段**上都
+// 成立，只是没有具体点位。这类车只在「本条路段没有任何已绑定车辆」时才补出来，点位取
+// 该段里程中点、幅别取该段幅别，辆数照抄；这样多路段老单的气泡也是「汽车吊 · 1 辆 · 半幅」，
+// 与审批详情同一套文案，不会退化成「路段占道」或少了辆数。
 func roadSliceOf(app *core.Application, featureID string) (core.ApplicationSegment, []core.RoadStopVO) {
 	var segment core.ApplicationSegment
 	for _, item := range app.Segments {
@@ -281,19 +287,16 @@ func roadSliceOf(app *core.Application, featureID string) (core.ApplicationSegme
 			break
 		}
 	}
-	bound := 0
-	for _, vehicle := range app.Vehicles {
-		if vehicle.FeatureID == featureID {
-			bound++
+	belongs := func(vehicle *core.ApplicationVehicle) bool {
+		if vehicle.SegmentID != nil && segment.ID != 0 {
+			return *vehicle.SegmentID == segment.ID
 		}
+		return vehicle.FeatureID == featureID
 	}
 	stops := make([]core.RoadStopVO, 0, len(app.Vehicles))
-	for _, vehicle := range app.Vehicles {
-		target := vehicle.FeatureID == featureID
-		if !target && vehicle.FeatureID == "" && bound == 0 && segment.SortNo == 0 {
-			target = true
-		}
-		if !target {
+	for index := range app.Vehicles {
+		vehicle := &app.Vehicles[index]
+		if !belongs(vehicle) {
 			continue
 		}
 		start, end := app.StartTime, app.EndTime
@@ -311,6 +314,37 @@ func roadSliceOf(app *core.Application, featureID string) (core.ApplicationSegme
 			Type:       vehicle.VehicleType,
 			Count:      vehicle.Quantity,
 			AtM:        vehicle.AtM,
+			StartTime:  start,
+			EndTime:    end,
+			OccupyType: string(occupyType),
+		})
+	}
+	if len(stops) > 0 {
+		return segment, stops
+	}
+	// 本条路段没有已绑定车辆：把「整单车辆」补到这一段上
+	atM := (segment.StartM + segment.EndM) / 2
+	for index := range app.Vehicles {
+		vehicle := &app.Vehicles[index]
+		if vehicle.SegmentID != nil || vehicle.FeatureID != "" {
+			continue
+		}
+		start, end := app.StartTime, app.EndTime
+		if vehicle.StartTime != nil && strings.TrimSpace(*vehicle.StartTime) != "" {
+			start = *vehicle.StartTime
+		}
+		if vehicle.EndTime != nil && strings.TrimSpace(*vehicle.EndTime) != "" {
+			end = *vehicle.EndTime
+		}
+		occupyType := segment.OccupyType
+		if vehicle.OccupyType != nil {
+			occupyType = *vehicle.OccupyType
+		}
+		point := atM
+		stops = append(stops, core.RoadStopVO{
+			Type:       vehicle.VehicleType,
+			Count:      vehicle.Quantity,
+			AtM:        &point,
 			StartTime:  start,
 			EndTime:    end,
 			OccupyType: string(occupyType),

@@ -55,7 +55,7 @@ func main() {
 		Users:       svc.NewUserService(store),
 		Apps:        applications,
 		Complaints:  svc.NewComplaintService(store, mapper, cfg),
-		Meetings:    svc.NewMeetingService(store, conflict, mapper, roads),
+		Groups:      svc.NewConflictGroupService(conflict, mapper, roads),
 		Maps:        svc.NewMapService(store, roads, sourceMap, snapshots, conflict),
 		Snapshots:   snapshots,
 		Credentials: credentials,

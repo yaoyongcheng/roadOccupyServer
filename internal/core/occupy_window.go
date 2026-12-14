@@ -78,6 +78,34 @@ func (a *Application) OccupyWindow() (OccupyWindow, bool) {
 	return OccupyWindow{Start: start, End: end}, true
 }
 
+// OccupySpanText 占道时间文案：把 StartTime / EndTime 按申请周期的 18:00 起点
+// 折算到真实日期，与前端 utils/time.ts 的 occupySpanText 同口径。
+//
+// 不能直接把 ApplyDate 和 StartTime 拼在一起：跨日单据（ApplyEndDate 非空）的
+// ApplyDate 是周期起点（某日 18:00），18:00 之前的钟点实际落在结束日上，
+// 拼出来就会像 1128 那样显示成「2026-12-13 14:25」，比真实占道日早一天。
+//
+// 同日 "2026-12-14 14:25–18:00"；跨零点 "2026-12-13 22:00–2026-12-14 02:00"。
+func (a *Application) OccupySpanText() string {
+	window, ok := a.OccupyWindow()
+	if !ok {
+		// 起止钟点缺失或倒挂（老数据）时退回原始写法，至少不丢信息
+		if a.ApplyEndDate != nil && !a.ApplyEndDate.IsZero() {
+			return string(a.ApplyDate) + " " + strings.TrimSpace(a.StartTime) + "–" +
+				string(*a.ApplyEndDate) + " " + strings.TrimSpace(a.EndTime)
+		}
+		return strings.TrimSpace(a.StartTime) + "–" + strings.TrimSpace(a.EndTime)
+	}
+	startDate := window.Start.Format(DateLayout)
+	endDate := window.End.Format(DateLayout)
+	startHM := window.Start.Format("15:04")
+	endHM := window.End.Format("15:04")
+	if startDate == endDate {
+		return startDate + " " + startHM + "–" + endHM
+	}
+	return startDate + " " + startHM + "–" + endDate + " " + endHM
+}
+
 // OccupyWindowsOn 该单在指定路段上的占道时间段。
 //
 // 占道时间是单据级字段（不按路段细分），所以只要这单确实占这条路段，就返回同一个窗口；

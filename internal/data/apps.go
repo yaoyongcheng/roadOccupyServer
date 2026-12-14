@@ -88,6 +88,19 @@ func buildAppWhere(filter AppFilter) (string, []any) {
 	return " where " + strings.Join(clauses, " and "), args
 }
 
+// occupyStartDateSQL 返回「占道时间开始日」的 SQL 表达式，排序键的第一段。
+//
+// 表里 apply_date 有两种口径，必须分开折算，否则跨日的单会排错位：
+//   - 新单（apply_end_date 有值）：存的是「周期起点日」，周期是当日 18:00 → 次日 18:00。
+//     start_time ≥ 18:00 落在起点当天，18:00 之前（如 15:30）其实落在次日，日期要 +1；
+//   - 旧单（apply_end_date 为 NULL）：存的就是占道日本身（当时还没引进周期概念），不用挪。
+//
+// start_time 是 varchar(5) 的零填充 "HH:mm"，与 '18:00' 直接比字符串等价于比钟点。
+func occupyStartDateSQL() string {
+	return "case when a.apply_end_date is not null and a.start_time < '18:00'" +
+		" then date_add(a.apply_date, interval 1 day) else a.apply_date end"
+}
+
 // orderBy 返回列表排序子句。
 //
 // 每个排序都必须带唯一键兜底（a.id）：列表是 offset 分页，若排序键存在并列
@@ -98,8 +111,12 @@ func orderBy(sort string) string {
 	switch strings.ToUpper(strings.TrimSpace(sort)) {
 	case "SUBMIT_ASC":
 		return " order by a.submitted_at asc, a.id asc"
-	case "APPLY_DATE_ASC":
-		return " order by a.apply_date asc, a.start_time asc, a.id asc"
+	case "APPLY_DATE_ASC", "OCCUPY_START_ASC":
+		// 占道时间开始：越早越靠前（待审批档用这个口径，先来的先处理）
+		return " order by " + occupyStartDateSQL() + " asc, a.start_time asc, a.id asc"
+	case "OCCUPY_START_DESC":
+		// 占道时间开始：越晚越靠前（审批列表「全部 / 已驳回 / 已审批」与劳务端各档）
+		return " order by " + occupyStartDateSQL() + " desc, a.start_time desc, a.id desc"
 	default:
 		return " order by a.updated_at desc, a.id desc"
 	}

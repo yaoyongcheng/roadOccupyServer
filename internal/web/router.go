@@ -20,7 +20,7 @@ type App struct {
 	Users       *svc.UserService
 	Apps        *svc.ApplicationService
 	Complaints  *svc.ComplaintService
-	Meetings    *svc.MeetingService
+	Groups      *svc.ConflictGroupService
 	Maps        *svc.MapService
 	Snapshots   *svc.MapSnapshotService
 	Credentials *svc.CredentialService
@@ -72,8 +72,6 @@ func (a *App) Handler() http.Handler {
 		requireAnyRole(core.RoleAreaManager, core.RoleManager)(a.approveApplication))
 	mux.HandleFunc("POST /api/applications/{id}/reject",
 		requireAnyRole(core.RoleAreaManager, core.RoleManager)(a.rejectApplication))
-	mux.HandleFunc("POST /api/applications/{id}/approve-with-edit",
-		requireRole(core.RoleManager, a.approveWithEdit))
 	mux.HandleFunc("PUT /api/applications/{id}/manager-edit", requireRole(core.RoleManager, a.managerEdit))
 	// 总图「一键审批」：场保部专属（片区经理页面上没有这个入口）
 	mux.HandleFunc("POST /api/applications/approve-batch", requireRole(core.RoleManager, a.approveBatch))
@@ -84,14 +82,12 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("GET /api/complaints/{id}", a.complaintDetail)
 	mux.HandleFunc("POST /api/complaints/{id}/reply", requireRole(core.RoleManager, a.replyComplaint))
 
-	/* ------------------------------- 工作台 / 冲突 / 协调会 ------------------------------- */
+	/* ------------------------------- 工作台 / 冲突 ------------------------------- */
 	mux.HandleFunc("GET /api/workbench/summary",
 		requireAnyRole(core.RoleAreaManager, core.RoleManager)(a.workbenchSummary))
 	mux.HandleFunc("GET /api/conflicts", requireRole(core.RoleManager, a.conflictGroups))
 	mux.HandleFunc("GET /api/conflicts/{featureId}", requireRole(core.RoleManager, a.conflictGroup))
 	mux.HandleFunc("POST /api/conflicts/resolve", requireRole(core.RoleManager, a.resolveConflicts))
-	mux.HandleFunc("GET /api/meetings/{date}", requireRole(core.RoleManager, a.meeting))
-	mux.HandleFunc("POST /api/meetings/{date}/confirm", requireRole(core.RoleManager, a.confirmMeeting))
 
 	/* ------------------------------- 地图 ------------------------------- */
 	mux.HandleFunc("GET /api/map/site", a.mapSite)
@@ -501,29 +497,6 @@ func (a *App) rejectApplication(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (a *App) approveWithEdit(w http.ResponseWriter, r *http.Request) {
-	principal := requirePrincipal(w, r)
-	if principal == nil {
-		return
-	}
-	id, ok := pathID(w, r)
-	if !ok {
-		return
-	}
-	var req svc.ManagerEditApproveRequest
-	if err := decodeBody(r, &req, false); err != nil {
-		badRequest(w, r)
-		return
-	}
-	if fieldErrors := svc.ValidateManagerEditApprove(&req); len(fieldErrors) > 0 {
-		validationFailed(w, r, fieldErrors)
-		return
-	}
-	handle(w, r, func() (any, error) {
-		return a.Apps.ApproveWithEdit(r.Context(), id, &req, principal)
-	})
-}
-
 func (a *App) managerEdit(w http.ResponseWriter, r *http.Request) {
 	principal := requirePrincipal(w, r)
 	if principal == nil {
@@ -547,7 +520,7 @@ func (a *App) managerEdit(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// approveBatch 一键审批（占道总图）：按日期 + 时段把待审批单据一次批完，仅场保部。
+// approveBatch 一键审批（占道总图）：按日期 + 时段把「预审批」单据一次终审，仅场保部。
 func (a *App) approveBatch(w http.ResponseWriter, r *http.Request) {
 	principal := requirePrincipal(w, r)
 	if principal == nil {
@@ -692,7 +665,7 @@ func (a *App) conflictGroups(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	handle(w, r, func() (any, error) {
-		return a.Meetings.Groups(r.Context(), date)
+		return a.Groups.Groups(r.Context(), date)
 	})
 }
 
@@ -703,7 +676,7 @@ func (a *App) conflictGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	featureID := r.PathValue("featureId")
 	handle(w, r, func() (any, error) {
-		return a.Meetings.Group(r.Context(), date, featureID)
+		return a.Groups.Group(r.Context(), date, featureID)
 	})
 }
 
@@ -723,35 +696,6 @@ func (a *App) resolveConflicts(w http.ResponseWriter, r *http.Request) {
 	}
 	handle(w, r, func() (any, error) {
 		return a.Apps.ResolveKeepFirst(r.Context(), &req, principal)
-	})
-}
-
-func (a *App) meeting(w http.ResponseWriter, r *http.Request) {
-	date, ok := pathDate(w, r)
-	if !ok {
-		return
-	}
-	handle(w, r, func() (any, error) {
-		return a.Meetings.Meeting(r.Context(), date)
-	})
-}
-
-func (a *App) confirmMeeting(w http.ResponseWriter, r *http.Request) {
-	principal := requirePrincipal(w, r)
-	if principal == nil {
-		return
-	}
-	date, ok := pathDate(w, r)
-	if !ok {
-		return
-	}
-	var req svc.MeetingConfirmRequest
-	if err := decodeBody(r, &req, true); err != nil {
-		badRequest(w, r)
-		return
-	}
-	handle(w, r, func() (any, error) {
-		return a.Meetings.Confirm(r.Context(), date, req.Force, principal)
 	})
 }
 
@@ -909,16 +853,6 @@ func pathID(w http.ResponseWriter, r *http.Request) (int64, bool) {
 		return 0, false
 	}
 	return value, true
-}
-
-func pathDate(w http.ResponseWriter, r *http.Request) (*core.Date, bool) {
-	raw := r.PathValue("date")
-	parsed, err := core.ParseDate(raw)
-	if err != nil {
-		badRequest(w, r)
-		return nil, false
-	}
-	return &parsed, true
 }
 
 func queryDate(w http.ResponseWriter, r *http.Request) (*core.Date, bool) {

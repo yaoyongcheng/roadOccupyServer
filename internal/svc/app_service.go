@@ -3,7 +3,6 @@ package svc
 import (
 	"context"
 	"encoding/json"
-	"sort"
 	"strings"
 	"time"
 
@@ -125,16 +124,12 @@ func (s *ApplicationService) List(ctx context.Context, user *core.Principal, sta
 		return core.PageResult[core.ApplicationSummaryVO]{}, err
 	}
 
-	// 待审批列表：冲突单据优先，其次按开始时间（片区经理 / 场保部两级都适用）
-	if user.IsApprover() && len(statuses) == 1 &&
-		(statuses[0] == core.StatusPending || statuses[0] == core.StatusSitePending) {
-		sort.SliceStable(items, func(i, j int) bool {
-			if items[i].Conflict != items[j].Conflict {
-				return items[i].Conflict
-			}
-			return items[i].StartTime < items[j].StartTime
-		})
-	}
+	// 排序一律由 data.ListApplications 的 order by 决定，这里不再二次重排。
+	//
+	// 以前待审批档在这里按「冲突优先 → 开始时间」排一遍，看着是产品口径，实际是
+	// 只排了当前这一页：分页游标仍按 SQL 的顺序翻页，页内再打乱只会让全局顺序更乱，
+	// 而且「冲突优先」与「按占道开始时间正序」是两套互相打架的规则。现在统一由
+	// sort=OCCUPY_START_ASC / OCCUPY_START_DESC 在 SQL 里排好，翻页与刷新天然连续。
 
 	effectivePage := page
 	if effectivePage < 0 {
@@ -339,14 +334,21 @@ func (s *ApplicationService) Update(ctx context.Context, id int64, req *Applicat
 		if app.OwnerID != user.ID {
 			return core.Forbidden("只能操作本人的申请")
 		}
-		if app.Status != core.StatusDraft && app.Status != core.StatusRejected {
-			return core.State("只有草稿或已驳回的申请可以修改")
+		/*
+		 * 只允许改草稿。已驳回单据不能再原地改（以前允许：改完提交换个状态就成了「重提」，
+		 * 等于把驳回留痕抹掉）。现在再申请走「一键新建」：以驳回单为模板 POST 创建新单，
+		 * 新单号、新提交时间，原单状态与审批意见完整保留。
+		 */
+		if app.Status != core.StatusDraft {
+			if app.Status == core.StatusRejected {
+				return core.State("已驳回的申请不能直接修改，请用「一键新建」生成新单据")
+			}
+			return core.State("只有草稿可以修改")
 		}
 		if err := s.validate(ctx, req, user); err != nil {
 			return err
 		}
 		now := time.Now()
-		before := app.Status
 		changes, err := s.diff(ctx, app, req)
 		if err != nil {
 			return err
@@ -358,11 +360,7 @@ func (s *ApplicationService) Update(ctx context.Context, id int64, req *Applicat
 			app.Status = core.StatusPending
 			app.SubmittedAt = core.Stamp(now)
 			clearApproval(app)
-			action := "提交申请"
-			if before == core.StatusRejected {
-				action = "修改后重提"
-			}
-			app.History = append(app.History, historyEntry(action, user, changes, now))
+			app.History = append(app.History, historyEntry("提交申请", user, changes, now))
 		} else {
 			app.Status = core.StatusDraft
 			app.History = append(app.History, historyEntry("保存草稿", user, nil, now))
@@ -385,25 +383,26 @@ func (s *ApplicationService) Update(ctx context.Context, id int64, req *Applicat
 	return vo, err
 }
 
-// Submit 提交草稿或修改后重提。
+// Submit 提交草稿。
+//
+// 已驳回单据不再支持「原地重提」（同 Update 的口径）：再申请走「一键新建」生成新单，
+// 驳回单作为留痕保留。这里显式拒绝 REJECTED，避免绕过前端把旧单状态改回待审批。
 func (s *ApplicationService) Submit(ctx context.Context, id int64, user *core.Principal) (core.ApplicationDetailVO, error) {
 	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
-		if app.Status != core.StatusDraft && app.Status != core.StatusRejected {
+		if app.Status == core.StatusRejected {
+			return core.State("已驳回的申请不能重提，请用「一键新建」生成新单据")
+		}
+		if app.Status != core.StatusDraft {
 			return core.State("当前状态不能提交")
 		}
 		if err := s.validateEntityForSubmit(ctx, app); err != nil {
 			return err
 		}
-		resubmit := app.Status == core.StatusRejected
 		app.Status = core.StatusPending
 		app.SubmittedAt = core.Stamp(now)
 		app.UpdatedAt = core.Timestamp{Time: now}
 		clearApproval(app)
-		action := "提交申请"
-		if resubmit {
-			action = "修改后重提"
-		}
-		app.History = append(app.History, historyEntry(action, user, nil, now))
+		app.History = append(app.History, historyEntry("提交申请", user, nil, now))
 		return nil
 	}, true, conflictsAlways)
 }
@@ -473,43 +472,12 @@ func (s *ApplicationService) Reject(ctx context.Context, id int64, opinion strin
 	}, false, conflictsNone)
 }
 
-// ApproveWithEdit 修改后通过（必须填写调整说明，分包端可见）。
-func (s *ApplicationService) ApproveWithEdit(ctx context.Context, id int64, req *ManagerEditApproveRequest,
-	user *core.Principal) (core.ApplicationDetailVO, error) {
-	opinion := strings.TrimSpace(req.AdjustNote)
-	if opinion == "" {
-		return core.ApplicationDetailVO{}, core.Invalid("修改后通过必须填写调整说明")
-	}
-	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
-		if !user.IsManager() {
-			return core.Forbidden("只有场保部可以修改后通过")
-		}
-		if app.Status != core.StatusSitePending {
-			return core.State("只有待场保部审批的申请可以修改后通过")
-		}
-		if err := s.validate(ctx, &req.ApplicationSaveRequest, user); err != nil {
-			return err
-		}
-		changes, err := s.diff(ctx, app, &req.ApplicationSaveRequest)
-		if err != nil {
-			return err
-		}
-		if err := s.applyFields(ctx, app, &req.ApplicationSaveRequest, now); err != nil {
-			return err
-		}
-		app.Status = core.StatusApproved
-		app.UpdatedAt = core.Timestamp{Time: now}
-		fillApproval(app, user, now, core.ActionApproveAfterEdit, opinion, strPointer(opinion))
-		app.History = append(app.History, historyEntry("修改后通过", user, changes, now))
-		return nil
-	}, true, conflictsNone)
-}
-
-// ApproveBatch 一键审批：把某个日期 + 时段内还在待审批的单据一次批完（仅场保部）。
+// ApproveBatch 一键审批：把某个日期 + 时段内的「预审批」单据一次终审（仅场保部）。
 //
-// 与逐张 Approve 的区别只有一个：还在片区经理环节（PENDING）的单，由场保部
-// 一并把片区经理节点记为通过——这是设计稿「一键审批」的既定口径（确认弹层
-// 明写「片区经理和场保部两个节点都会记为通过」）。任一张失败不影响其它，
+// 只处理 SITE_PENDING（预审批 = 片区经理已通过、待场保部终审）：确认弹层里的
+// 待终审张数就是这一档的数量，点确认后也只对这一档写场保部终审。
+// 还在片区经理环节（PENDING）的单**不参与**——状态、审批字段与处理记录都保持原样，
+// 仍由片区经理逐张处理，避免一次点击越过前一级审批。任一张失败不影响其它，
 // 结果里逐张回报，前端按成功张数给提示。
 func (s *ApplicationService) ApproveBatch(ctx context.Context, date core.Date, startTime, endTime, opinion string,
 	user *core.Principal) (core.ApproveBatchVO, error) {
@@ -536,8 +504,9 @@ func (s *ApplicationService) ApproveBatch(ctx context.Context, date core.Date, s
 
 	var pending []*core.Application
 	if err := s.store.Read(ctx, func(ex data.Ex) error {
+		// 只取预审批：一键审批跳过片区经理环节，待审批（PENDING）不得被顺手批掉
 		loaded, err := data.FindApplicationsByDateSpanAndStatuses(ctx, ex, effective, endDate,
-			[]core.AppStatus{core.StatusPending, core.StatusSitePending})
+			[]core.AppStatus{core.StatusSitePending})
 		if err != nil {
 			return err
 		}
@@ -559,14 +528,9 @@ func (s *ApplicationService) ApproveBatch(ctx context.Context, date core.Date, s
 	result := core.ApproveBatchVO{Failed: make([]core.ApproveBatchFailureVO, 0)}
 	for _, item := range pending {
 		_, err := s.simpleTransition(ctx, item.ID, user, func(app *core.Application, now time.Time) error {
-			switch app.Status {
-			case core.StatusPending:
-				fillAreaApproval(app, user, now, core.ActionApprove, text)
-				app.History = append(app.History, historyEntry("片区经理通过（一键审批）", user, nil, now))
-			case core.StatusSitePending:
-				// 已在片区经理环节之后，只补场保部这一节点
-			default:
-				return core.State("只有待审批的申请可以一键审批")
+			// 读取到写入之间状态可能被别人改掉：只认预审批，其余一律不动
+			if app.Status != core.StatusSitePending {
+				return core.State("只有预审批的申请可以一键终审")
 			}
 			app.Status = core.StatusApproved
 			app.UpdatedAt = core.Timestamp{Time: now}
@@ -1409,34 +1373,49 @@ func (s *ApplicationService) diff(ctx context.Context, app *core.Application,
 	return changes, nil
 }
 
-func (s *ApplicationService) storedSegmentText(ctx context.Context, segments []core.ApplicationSegment) (string, error) {
+// storedSegmentText 处理记录里的「占道位置」文案：只写路段名。
+//
+// 不带桩号与里程 —— 一张单动辄两三条路段，一串 K0+000～K0+151 约 151m 在
+// 审批记录里会换行糊成一片；读者关心的是「改了哪条路」，具体里程在详情与
+// PDF 里都有。相应地，只改里程不改路段时不算「占道位置」变更。
+func (s *ApplicationService) storedSegmentText(ctx context.Context,
+	segments []core.ApplicationSegment) (string, error) {
 	if len(segments) == 0 {
 		return "未选路段", nil
 	}
-	parts := make([]string, 0, len(segments))
+	names := make([]string, 0, len(segments))
 	for _, segment := range segments {
 		road, err := s.roads.Find(ctx, segment.FeatureID)
 		if err != nil {
 			return "", err
 		}
-		parts = append(parts, core.SegmentText(road, segment.StartM, segment.EndM))
+		names = append(names, roadNameText(road))
 	}
-	return join(parts, "；"), nil
+	return join(names, "；"), nil
 }
 
-func (s *ApplicationService) requestSegmentText(ctx context.Context, segments []SegmentRequest) (string, error) {
+func (s *ApplicationService) requestSegmentText(ctx context.Context,
+	segments []SegmentRequest) (string, error) {
 	if len(segments) == 0 {
 		return "未选路段", nil
 	}
-	parts := make([]string, 0, len(segments))
+	names := make([]string, 0, len(segments))
 	for _, segment := range segments {
 		road, err := s.roads.Get(ctx, segment.FeatureID)
 		if err != nil {
 			return "", err
 		}
-		parts = append(parts, core.SegmentText(road, segment.StartValue(), segment.EndValue()))
+		names = append(names, roadNameText(road))
 	}
-	return join(parts, "；"), nil
+	return join(names, "；"), nil
+}
+
+// roadNameText 路段名；查不到路网时退回「未知道路」，与 core.SegmentText 同口径。
+func roadNameText(road *core.Road) string {
+	if road == nil {
+		return "未知道路"
+	}
+	return road.Name
 }
 
 func storedVehicleText(vehicles []core.ApplicationVehicle) string {
