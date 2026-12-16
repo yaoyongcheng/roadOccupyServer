@@ -166,6 +166,8 @@ type User struct {
 	PasswordHash string
 	Name         string
 	Unit         string
+	// UnitShort 单位四字别名（sys_user 维护，作为单位别名的权威来源，不覆盖 Unit 全称）
+	UnitShort    string
 	Phone        string
 	Title        string
 	Role         Role

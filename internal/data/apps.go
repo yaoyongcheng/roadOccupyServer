@@ -10,7 +10,11 @@ import (
 	"roadoccupy.local/server/internal/core"
 )
 
-const applicationColumns = `a.id, a.code, a.owner_id, a.applicant_unit, a.unit_short, a.contact, a.phone,
+// applicationColumns 查询申请单：unit_short 优先读取 sys_user 中同单位账号维护的别名，
+// 缺失时（如管理员补录的外部单位尚无账号）回退到 occupy_application.unit_short 副本。
+const applicationColumns = `a.id, a.code, a.owner_id, a.applicant_unit,
+	coalesce((select su.unit_short from sys_user su where su.unit = a.applicant_unit and su.unit_short <> '' order by su.id limit 1), a.unit_short) as unit_short,
+	a.contact, a.phone,
 	a.reason, a.purpose, a.apply_date, a.apply_end_date, a.start_time, a.end_time, a.default_occupy, a.status, a.source,
 	a.remark, a.submitted_at,
 	a.area_approver_id, a.area_approver_name, a.area_approver_dept, a.area_approved_at, a.area_opinion, a.area_action,

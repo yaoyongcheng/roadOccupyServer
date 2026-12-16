@@ -8,6 +8,7 @@ type UserVO struct {
 	Account   string `json:"account"`
 	Name      string `json:"name"`
 	Unit      string `json:"unit"`
+	UnitShort string `json:"unitShort"`
 	Phone     string `json:"phone"`
 	Title     string `json:"title"`
 	Role      string `json:"role"`

@@ -175,6 +175,7 @@ func ToUserVO(user *core.User) core.UserVO {
 		Account:   user.Account,
 		Name:      user.Name,
 		Unit:      user.Unit,
+		UnitShort: user.UnitShort,
 		Phone:     user.Phone,
 		Title:     user.Title,
 		Role:      string(user.Role),

@@ -1208,16 +1208,42 @@ func (s *ApplicationService) validateEntityForSubmit(ctx context.Context, app *c
 	return nil
 }
 
-// resolveUnitAlias 计算并复用单位四字别名：先查已落库映射（同一全称沿用旧别名），
-// 新单位名则在全局未被占用的四字别名中生成；完整名称始终保留在 applicant_unit。
+// resolveUnitAlias 计算申请单要落库的四字单位别名：以 sys_user.unit_short 为准，
+// 优先取申报账号本人在 sys_user 中维护的别名（单位一致时），其次按单位全称查同单位账号，
+// 都没有时才按规则生成（同时避开两处已占用的别名）。完整名称始终保留在 applicant_unit。
 func (s *ApplicationService) resolveUnitAlias(ctx context.Context, app *core.Application, unit string) (string, error) {
+	unit = strings.TrimSpace(unit)
+	db := s.store.DB()
 	var excludeID int64
 	if app != nil {
 		excludeID = app.ID
 	}
-	aliases, err := data.UnitAliasMap(ctx, s.store.DB(), excludeID)
+	if app != nil && app.OwnerID > 0 {
+		owner, err := data.FindUserByID(ctx, db, app.OwnerID)
+		if err != nil {
+			return "", err
+		}
+		if owner != nil && owner.UnitShort != "" && strings.TrimSpace(owner.Unit) == unit {
+			return owner.UnitShort, nil
+		}
+	}
+	if alias, err := data.UserUnitShort(ctx, db, unit); err != nil {
+		return "", err
+	} else if alias != "" {
+		return alias, nil
+	}
+	aliases, err := data.UnitAliasMap(ctx, db, excludeID)
 	if err != nil {
 		return "", err
+	}
+	if userAliases, err := data.UserUnitAliasMap(ctx, db, 0); err != nil {
+		return "", err
+	} else {
+		for name, alias := range userAliases {
+			if _, exists := aliases[name]; !exists {
+				aliases[name] = alias
+			}
+		}
 	}
 	return core.UnitAliasResolve(unit, aliases), nil
 }

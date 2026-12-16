@@ -51,9 +51,24 @@ func (s *UserService) UpdateProfile(ctx context.Context, principal *core.Princip
 		user.Name = strings.TrimSpace(req.Name)
 		user.Unit = strings.TrimSpace(req.Unit)
 		user.Phone = strings.TrimSpace(req.Phone)
+		// 单位全称保存在 unit；四字别名单独维护在 unit_short，供申请单/气泡读取
+		aliases, err := data.UserUnitAliasMap(ctx, ex, user.ID)
+		if err != nil {
+			return err
+		}
+		if appAliases, err := data.UnitAliasMap(ctx, ex, 0); err != nil {
+			return err
+		} else {
+			for unit, alias := range appAliases {
+				if _, exists := aliases[unit]; !exists {
+					aliases[unit] = alias
+				}
+			}
+		}
+		user.UnitShort = core.UnitAliasResolve(user.Unit, aliases)
 		now := time.Now()
 		user.UpdatedAt = now
-		if err := data.UpdateUserProfile(ctx, ex, user.ID, user.Name, user.Unit, user.Phone, now); err != nil {
+		if err := data.UpdateUserProfile(ctx, ex, user.ID, user.Name, user.Unit, user.UnitShort, user.Phone, now); err != nil {
 			return err
 		}
 		value := ToUserVO(user)
