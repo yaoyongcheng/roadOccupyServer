@@ -1208,6 +1208,20 @@ func (s *ApplicationService) validateEntityForSubmit(ctx context.Context, app *c
 	return nil
 }
 
+// resolveUnitAlias 计算并复用单位四字别名：先查已落库映射（同一全称沿用旧别名），
+// 新单位名则在全局未被占用的四字别名中生成；完整名称始终保留在 applicant_unit。
+func (s *ApplicationService) resolveUnitAlias(ctx context.Context, app *core.Application, unit string) (string, error) {
+	var excludeID int64
+	if app != nil {
+		excludeID = app.ID
+	}
+	aliases, err := data.UnitAliasMap(ctx, s.store.DB(), excludeID)
+	if err != nil {
+		return "", err
+	}
+	return core.UnitAliasResolve(unit, aliases), nil
+}
+
 // applyFields 校验并写入表单字段（同时重建路段、车辆、安全措施明细）。
 func (s *ApplicationService) applyFields(ctx context.Context, app *core.Application, req *ApplicationSaveRequest,
 	now time.Time) error {
@@ -1220,8 +1234,13 @@ func (s *ApplicationService) applyFields(ctx context.Context, app *core.Applicat
 		return core.Invalid("申请日期格式不正确，应为 yyyy-MM-dd")
 	}
 	unit := strings.TrimSpace(req.ApplicantUnit)
+	unitShort, err := s.resolveUnitAlias(ctx, app, unit)
+	if err != nil {
+		return err
+	}
 	app.ApplicantUnit = unit
-	app.UnitShort = core.GuessShort(unit)
+	// unit_short 单独存四字别名，不覆盖 applicant_unit 全称
+	app.UnitShort = unitShort
 	app.Contact = strings.TrimSpace(req.Contact)
 	app.Phone = strings.TrimSpace(req.Phone)
 	app.Reason = strings.TrimSpace(req.Reason)

@@ -218,6 +218,7 @@ export INTEGRATION_ENC_KEY='<外部凭据加密密钥>'
 | `V7__cross_day_and_vehicle_stops.sql` | 跨日时段（结束日期）+ 车辆下沉到路段 |
 | `V8__two_level_approval.sql` | 片区经理 + 场保部两级审批 |
 | `V9__five_status_only.sql` | 状态收敛为五种：历史 `EXPIRED` 并回 `APPROVED` |
+| `V10__unit_four_char_alias.sql` | 申请单位四字别名回填到 `unit_short`（保留 `applicant_unit` 全称） |
 
 **重置数据**：
 

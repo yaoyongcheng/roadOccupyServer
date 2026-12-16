@@ -192,6 +192,7 @@ func (s *MapService) Overview(ctx context.Context, date *core.Date, startTime, e
 				ID:            app.ID,
 				Code:          app.Code,
 				ApplicantUnit: app.ApplicantUnit,
+				UnitShort:     app.UnitShort,
 				Contact:       app.Contact,
 				Phone:         app.Phone,
 				Purpose:       app.Purpose,

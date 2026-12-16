@@ -318,6 +318,8 @@ type RoadApplicationVO struct {
 	ID            int64    `json:"id"`
 	Code          string   `json:"code"`
 	ApplicantUnit string   `json:"applicantUnit"`
+	// 单位四字别名（独立字段，展示与导出使用；applicantUnit 保留完整全称）
+	UnitShort     string   `json:"unitShort"`
 	Contact       string   `json:"contact"`
 	Phone         string   `json:"phone"`
 	Purpose       string   `json:"purpose"`

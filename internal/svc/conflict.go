@@ -101,6 +101,11 @@ func (s *ConflictService) HitsIn(ctx context.Context, self *core.Application, po
 			} else if road != nil {
 				roadName = road.Name
 			}
+			// 冲突提示展示四字单位别名（完整全称仍保留在 applicant_unit）
+			otherUnit := other.UnitShort
+			if otherUnit == "" {
+				otherUnit = other.ApplicantUnit
+			}
 			hits = append(hits, core.ConflictHitVO{
 				OtherID:        other.ID,
 				OtherCode:      other.Code,
@@ -109,7 +114,7 @@ func (s *ConflictService) HitsIn(ctx context.Context, self *core.Application, po
 				Severity:       string(severity),
 				SeverityLabel:  severity.Label(),
 				OverlapMinutes: overlap,
-				OtherUnit:      other.ApplicantUnit,
+				OtherUnit:      otherUnit,
 				OtherPurpose:   other.Purpose,
 				OtherTime:      other.SlotText(),
 				OtherType:      otherType.Label(),

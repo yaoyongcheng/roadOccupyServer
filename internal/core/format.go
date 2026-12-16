@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 /* ------------------------------- 展示文本 ------------------------------- */
@@ -39,44 +40,147 @@ func OccupyText(t OccupyType) string {
 	return t.Label()
 }
 
-var shortTable = [][2]string{
-	{"中建三局钢构", "钢构"},
-	{"中建三局安装", "安装"},
-	{"中建三局", "三局"},
-	{"浙江建工", "浙建"},
-	{"上海宝冶", "宝冶"},
-	{"江苏南通", "南通"},
-	{"华西屋面", "华西"},
-	{"广东电白", "电白"},
-	{"安徽送变电", "送变电"},
-	{"场保部", "场保"},
+// 已知单位的四字别名表：保留「地域/品牌 + 业务特征」这一类最能区分彼此的信息。
+// 匹配顺序从具体到笼统：先命中的优先（如「中建三局钢构」先于「中建三局」）。
+var unitAliasTable = [][2]string{
+	{"中建三局钢构", "三局钢构"},
+	{"中建三局安装", "三局安装"},
+	{"中建三局劳务", "三局劳务"},
+	{"中建三局", "中建三局"},
+	{"浙江建工混凝土", "浙江建工"},
+	{"浙江建工", "浙江建工"},
+	{"上海宝冶构件", "上海宝冶"},
+	{"上海宝冶", "上海宝冶"},
+	{"江苏南通劳务", "南通劳务"},
+	{"江苏南通", "南通劳务"},
+	{"华西屋面", "华西屋面"},
+	{"广东电白", "广东电白"},
+	{"安徽送变电", "安徽送变"},
+	{"场保部", "场保部门"},
 }
 
-// GuessShort 单位简称推断，与前端 guessShort 一致。
-func GuessShort(unit string) string {
+// UnitAliasResolve 为一笔申请确定四字单位别名：
+//   - 同一完整单位名此前已落库过别名时直接沿用，保证历史单据展示一致；
+//   - 新单位名生成一个未被其它单位占用的四字别名（existing: 单位全称 -> 已用别名）；
+//   - 完整单位名保留在原字段 applicant_unit，不会被别名覆盖。
+func UnitAliasResolve(unit string, existing map[string]string) string {
+	unit = strings.TrimSpace(unit)
 	if unit == "" {
-		return "单位"
+		unit = "申请单位"
 	}
-	for _, row := range shortTable {
-		if strings.Contains(unit, row[0]) {
-			return row[1]
+	if alias, ok := existing[unit]; ok && utf8.RuneCountInString(alias) == 4 {
+		return alias
+	}
+	taken := make(map[string]bool, len(existing))
+	for _, alias := range existing {
+		if utf8.RuneCountInString(alias) == 4 {
+			taken[alias] = true
 		}
 	}
-	compact := strings.Map(func(r rune) rune {
+	return UnitAlias(unit, taken)
+}
+
+// compactUnit 去掉空白与常见标点，只留下单位名称的有效字符。
+func compactUnit(unit string) string {
+	return strings.Map(func(r rune) rune {
 		switch r {
-		case ' ', '\t', '\n', '\v', '\f', '\r':
+		case ' ', '\t', '\n', '\v', '\f', '\r', '　', '(', ')', '（', '）', '[', ']', '【', '】',
+			'<', '>', '《', '》', '·', '・', '.', ',', '，', '。', '、', '-', '_', '/', '\\', '|', '\'', '"':
 			return -1
 		}
 		return r
-	}, unit)
-	if compact == "" {
-		return "单位"
+	}, strings.TrimSpace(unit))
+}
+
+// fitAlias4 把任意候选裁成恰好四个字符（不足时用「单位」补齐，最后截到 4 字）。
+func fitAlias4(value string) string {
+	runes := []rune(value)
+	if len(runes) == 4 {
+		return value
 	}
-	runes := []rune(compact)
-	if len(runes) > 2 {
-		runes = runes[:2]
+	if len(runes) > 4 {
+		return string(runes[:4])
+	}
+	pad := []rune("单位单")
+	for i := 0; len(runes) < 4; i += 1 {
+		runes = append(runes, pad[i%len(pad)])
 	}
 	return string(runes)
+}
+
+// aliasCandidates 按可读性从高到低给出候选四字别名（用于去重时依次尝试）。
+func aliasCandidates(unit string) []string {
+	compact := compactUnit(unit)
+	if compact == "" {
+		return []string{"申请单位"}
+	}
+	candidates := make([]string, 0, 10)
+	add := func(value string) {
+		alias := fitAlias4(value)
+		for _, existing := range candidates {
+			if existing == alias {
+				return
+			}
+		}
+		candidates = append(candidates, alias)
+	}
+	// 1) 已知单位优先用人工整理的、语义清晰的别名
+	for _, row := range unitAliasTable {
+		if strings.Contains(compact, row[0]) {
+			add(row[1])
+		}
+	}
+	runes := []rune(compact)
+	if len(runes) >= 4 {
+		// 2) 名称首四字 / 尾四字 / 首尾各两字：尽量保留品牌或业务特征
+		add(string(runes[:4]))
+		add(string(runes[len(runes)-4:]))
+		add(string(runes[:2]) + string(runes[len(runes)-2:]))
+		add(string(runes[:1]) + string(runes[len(runes)-3:]))
+		add(string(runes[:3]) + string(runes[len(runes)-1]))
+		add(string(runes[len(runes)-2:]) + string(runes[:2]))
+	} else {
+		add(compact + "单位")
+	}
+	if len(candidates) == 0 {
+		add(compact)
+	}
+	return candidates
+}
+
+// UnitAlias 生成单位四字别名：全局唯一、彼此可区分，且同一完整名称总是得到同一别名。
+// taken 是其它单位已占用的别名集合；冲突时先用名称里的其它截取方式，再追加可读后缀。
+// 返回的别名总是恰好四个字符；完整单位名仍保存在原字段，不被覆盖。
+func UnitAlias(unit string, taken map[string]bool) string {
+	candidates := aliasCandidates(unit)
+	for _, candidate := range candidates {
+		if !taken[candidate] {
+			return candidate
+		}
+	}
+	base := candidates[0]
+	runes := []rune(base)
+	prefix := string(runes[:3])
+	// 前三字相同的情况下，用可读的干支/方位字做后缀区分；先常用字，再退回 CJK 区顺序查找，
+	// 确保只要还有可用的四字组合就一定能得到唯一别名。
+	for _, r := range "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥一二三四五六七八九十东南西北中正新泰安顺发福源鑫" {
+		candidate := prefix + string(r)
+		if !taken[candidate] {
+			return candidate
+		}
+	}
+	for r := rune(0x4e00); r <= 0x9fa5; r += 1 {
+		candidate := prefix + string(r)
+		if !taken[candidate] {
+			return candidate
+		}
+	}
+	return base
+}
+
+// GuessShort 兼容旧调用：返回四字别名（已存在唯一性需求时用 UnitAlias）。
+func GuessShort(unit string) string {
+	return UnitAlias(unit, nil)
 }
 
 /* -------------------------------- 时间 -------------------------------- */

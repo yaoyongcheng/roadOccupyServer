@@ -499,6 +499,34 @@ func loadHistory(ctx context.Context, ex Ex, ids []any, placeholders string, byI
 
 /* -------------------------------- 写入 -------------------------------- */
 
+// UnitAliasMap 读取已落库的单位别名映射（完整单位名 -> 四字别名），供新单据沿用/去重。
+// excludeID 排除当前正在修改的单据自身，避免把自身旧别名当作别人占用。
+func UnitAliasMap(ctx context.Context, ex Ex, excludeID int64) (map[string]string, error) {
+	rows, err := ex.QueryContext(ctx,
+		`select applicant_unit, unit_short from occupy_application where id <> ? and unit_short <> '' order by id`,
+		excludeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	aliases := make(map[string]string)
+	for rows.Next() {
+		var unit, alias string
+		if err := rows.Scan(&unit, &alias); err != nil {
+			return nil, err
+		}
+		unit = strings.TrimSpace(unit)
+		alias = strings.TrimSpace(alias)
+		if unit == "" || alias == "" {
+			continue
+		}
+		if _, exists := aliases[unit]; !exists {
+			aliases[unit] = alias
+		}
+	}
+	return aliases, rows.Err()
+}
+
 func InsertApplication(ctx context.Context, ex Ex, app *core.Application) (int64, error) {
 	res, err := ex.ExecContext(ctx,
 		`insert into occupy_application (code, owner_id, applicant_unit, unit_short, contact, phone, reason, purpose,
