@@ -14,6 +14,15 @@ import (
 // endOfDay 与 core 内部的 24:00 口径一致（core 未导出该常量）
 const endOfDay = "24:00"
 
+// 点位阶段：此刻正在占道 / 30 分钟内即将占道。
+const (
+	livePhaseActive   = "ACTIVE"
+	livePhaseUpcoming = "UPCOMING"
+)
+
+// upcomingWindow 即将占道点位的提前显示窗口（含边界）。
+const upcomingWindow = 30 * time.Minute
+
 /*
 实时地图（此刻正在占道）。
 
@@ -22,9 +31,15 @@ const endOfDay = "24:00"
   - Overview 回答「某天某时段哪些路被占」，粒度是路段，不含车辆里程点位；
   - Live 只回答「现在」，粒度是点位（一台车一个点），带 atM 供地图定位与贴气泡。
 
-候选池直接用 FindApplicationsByDateAndStatuses(今天)：它的 WHERE 是
-`apply_date = ? or apply_end_date = ?`，昨天 18:00 起跨到今天 06:00 的单据
-也会被捞进来，再由 coversAt 按真实时刻二次判定 —— 只靠日期会漏掉跨日时段。
+一次把今天和明天的单据都捞进来（FindApplicationsByDateSpanAndStatuses）：
+昨天 18:00 起跨到今天的单据、以及今天深夜跨零点后在 30 分钟内即将开始的
+明天单据都在池子里，再由 livePhaseAt 按真实时刻二次判定 —— 只靠当天日期
+会漏掉跨日时段与零点前后的即将占道点位。
+
+点位分两类（前端气泡据此显示倒计时）：
+  - ACTIVE：此刻正在占道，气泡显示「剩余占道：X 时 Y 分」；
+  - UPCOMING：尚未开始但距开始不超过 30 分钟，气泡显示「即将占道：Y 分」。
+路段着色与占道统计只认 ACTIVE，即将占道的点位不会提前把道路染红/染黄。
 
 接口只要求登录（见 router 的 mapLive），不做 owner 归属收口：现场任何账号
 都要能看到别人正在占的路，否则劳务端看到的是一张空图（列表接口对劳务
@@ -41,7 +56,9 @@ const endOfDay = "24:00"
 func (s *MapService) Live(ctx context.Context, now time.Time) (*core.LiveMapVO, error) {
 	var apps []*core.Application
 	if err := s.store.Read(ctx, func(ex data.Ex) error {
-		loaded, err := data.FindApplicationsByDateAndStatuses(ctx, ex, core.DateOf(now), liveStatuses())
+		today := core.DateOf(now)
+		tomorrow := core.DateOf(now.AddDate(0, 0, 1))
+		loaded, err := data.FindApplicationsByDateSpanAndStatuses(ctx, ex, today, tomorrow, liveStatuses())
 		apps = loaded
 		return err
 	}); err != nil {
@@ -68,9 +85,13 @@ func (s *MapService) Live(ctx context.Context, now time.Time) (*core.LiveMapVO, 
 
 	// 路段着色：此刻有全幅占道就是 full，只有半幅就是 half。
 	// 只回有占道的路段，前端把没出现的路段按 free 处理，省一半传输。
+	// 即将占道（UPCOMING）的点位不参与着色与统计，避免还没到点就把路染红。
 	busy := make(map[string]bool, len(points))
 	full := make(map[string]bool, len(points))
 	for _, point := range points {
+		if point.Phase != livePhaseActive {
+			continue
+		}
 		busy[point.FeatureID] = true
 		if point.OccupyType == string(core.OccupyFull) {
 			full[point.FeatureID] = true
@@ -105,7 +126,7 @@ func (s *MapService) Live(ctx context.Context, now time.Time) (*core.LiveMapVO, 
 	return result, nil
 }
 
-// livePointsOf 把一张单据展开成「此刻正在占道」的点位。
+// livePointsOf 把一张单据展开成「此刻正在占道 / 30 分钟内即将占道」的点位。
 //
 // 时段来源与前端 viewSegments 完全一致：优先用车辆自己的时段，没填就沿用申请级时段；
 // 车辆按 segment_id 归到路段，旧单据没有 segment_id 时整批挂到第一条路段上。
@@ -114,14 +135,15 @@ func livePointsOf(app *core.Application, names map[string]string, now time.Time)
 	for segIndex, seg := range app.Segments {
 		vehicles := segmentVehicles(app, seg, segIndex)
 		if len(vehicles) == 0 {
-			// 没登记车辆的路段：段级时段覆盖此刻时，仍要在地图上高亮与出点，
+			// 没登记车辆的路段：段级时段覆盖此刻（或即将开始）时，仍要出点，
 			// 否则「申请了占道却没填车辆」的路会看起来完全没被占。
 			start, end := app.StartTime, app.EndTime
-			if !coversAt(app, start, end, now) {
+			phase, from, to, ok := livePhaseAt(app, start, end, now)
+			if !ok {
 				continue
 			}
 			out = append(out, core.LivePointVO{
-				Key:           keyOf(app.ID, seg.FeatureID, 0),
+				Key:           keyOf(app.ID, seg.FeatureID, segIndex, 0),
 				AppID:         app.ID,
 				Code:          app.Code,
 				FeatureID:     seg.FeatureID,
@@ -130,6 +152,9 @@ func livePointsOf(app *core.Application, names map[string]string, now time.Time)
 				OccupyType:    string(seg.OccupyType),
 				StartTime:     start,
 				EndTime:       end,
+				Phase:         phase,
+				StartAt:       core.Timestamp{Time: from},
+				EndAt:         core.Timestamp{Time: to},
 				Date:          app.ApplyDate,
 				EndDate:       app.ApplyEndDate,
 				ApplicantUnit: app.ApplicantUnit,
@@ -151,7 +176,8 @@ func livePointsOf(app *core.Application, names map[string]string, now time.Time)
 			if vehicle.EndTime != nil && strings.TrimSpace(*vehicle.EndTime) != "" {
 				end = *vehicle.EndTime
 			}
-			if !coversAt(app, start, end, now) {
+			phase, from, to, ok := livePhaseAt(app, start, end, now)
+			if !ok {
 				continue
 			}
 			occupy := seg.OccupyType
@@ -163,7 +189,7 @@ func livePointsOf(app *core.Application, names map[string]string, now time.Time)
 				atM = *vehicle.AtM
 			}
 			out = append(out, core.LivePointVO{
-				Key:           keyOf(app.ID, seg.FeatureID, index),
+				Key:           keyOf(app.ID, seg.FeatureID, segIndex, index),
 				AppID:         app.ID,
 				Code:          app.Code,
 				FeatureID:     seg.FeatureID,
@@ -174,6 +200,9 @@ func livePointsOf(app *core.Application, names map[string]string, now time.Time)
 				OccupyType:    string(occupy),
 				StartTime:     start,
 				EndTime:       end,
+				Phase:         phase,
+				StartAt:       core.Timestamp{Time: from},
+				EndAt:         core.Timestamp{Time: to},
 				Date:          app.ApplyDate,
 				EndDate:       app.ApplyEndDate,
 				ApplicantUnit: app.ApplicantUnit,
@@ -226,6 +255,15 @@ coversAt 某个钟点时段的绝对区间是否含 now。
   - 终点 24:00 算起始日（当天零点收官），18:00 之前算结束日，正好 18:00 算起始日。
 */
 func coversAt(app *core.Application, start, end string, now time.Time) bool {
+	from, to := liveSpan(app, start, end)
+	if from.IsZero() || to.IsZero() {
+		return false
+	}
+	return !now.Before(from) && now.Before(to)
+}
+
+// liveSpan 按跨日规则把单据 / 车辆的钟点时段折算成绝对起止时刻。
+func liveSpan(app *core.Application, start, end string) (time.Time, time.Time) {
 	startDay, endDay := app.ApplyDate, app.ApplyDate
 	if app.ApplyEndDate != nil && !app.ApplyEndDate.IsZero() {
 		if !onFirstDay(start, false) {
@@ -235,12 +273,30 @@ func coversAt(app *core.Application, start, end string, now time.Time) bool {
 			endDay = *app.ApplyEndDate
 		}
 	}
-	from := instantOn(startDay, start)
-	to := instantOn(endDay, end)
+	return instantOn(startDay, start), instantOn(endDay, end)
+}
+
+/*
+livePhaseAt 判定点位此刻属于哪个阶段：
+  - [from, to) 内：ACTIVE（正在占道）；
+  - 尚未开始且距开始不超过 30 分钟：UPCOMING（即将占道）；
+  - 其它（已结束 / 超过 30 分钟才开始的）不进实时地图。
+
+窗口边界：start == now+30m 仍算即将占道；start == now 已算 ACTIVE；
+end == now 已经结束。
+*/
+func livePhaseAt(app *core.Application, start, end string, now time.Time) (string, time.Time, time.Time, bool) {
+	from, to := liveSpan(app, start, end)
 	if from.IsZero() || to.IsZero() {
-		return false
+		return "", time.Time{}, time.Time{}, false
 	}
-	return !now.Before(from) && now.Before(to)
+	if !now.Before(from) && now.Before(to) {
+		return livePhaseActive, from, to, true
+	}
+	if now.Before(from) && !from.After(now.Add(upcomingWindow)) && to.After(now) {
+		return livePhaseUpcoming, from, to, true
+	}
+	return "", time.Time{}, time.Time{}, false
 }
 
 func onFirstDay(hm string, asEnd bool) bool {
@@ -281,6 +337,8 @@ func roadName(names map[string]string, featureID string) string {
 	return featureID
 }
 
-func keyOf(appID int64, featureID string, index int) string {
-	return strconv.FormatInt(appID, 10) + "-" + featureID + "-" + strconv.Itoa(index)
+// keyOf 点位唯一键：路网合并后同一张单据的两段旧路可能落到同一条新路，
+// 只带 featureID + 段内车辆序号会撞 key，导致地图只画得出一个点位；带上段序号区分。
+func keyOf(appID int64, featureID string, segIndex, index int) string {
+	return strconv.FormatInt(appID, 10) + "-" + featureID + "-" + strconv.Itoa(segIndex) + "-" + strconv.Itoa(index)
 }

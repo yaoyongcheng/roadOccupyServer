@@ -384,30 +384,34 @@ type OverviewVO struct {
 	Roads       []RoadStateVO     `json:"roads"`
 }
 
-// LivePointVO 实时地图上的一个占道点位：当前时刻正在占道的一台车
-// （路段没有任何车辆时，退化为一段「无车辆的占道路段」）。
+// LivePointVO 实时地图上的一个占道点位：当前时刻正在占道（ACTIVE）
+// 或 30 分钟内即将占道（UPCOMING）的一台车（无车辆时退化为一段占道路段）。
 //
 // 与总图的 RoadApplicationVO 区别在于这里是点位粒度：带 atM（沿路段里程），
 // 前端据此在地图上画车辆点并贴气泡，所以不带联系方式等无关字段。
 type LivePointVO struct {
 	// Key 点位唯一键（单据 + 路段 + 序号），前端用作气泡与点位的关联 id
-	Key           string `json:"key"`
-	AppID         int64  `json:"appId"`
-	Code          string `json:"code"`
-	FeatureID     string `json:"featureId"`
-	RoadName      string `json:"roadName"`
-	AtM           int    `json:"atM"`
-	VehicleType   string `json:"vehicleType"`
-	Quantity      int    `json:"quantity"`
-	OccupyType    string `json:"occupyType"`
-	StartTime     string `json:"startTime"`
-	EndTime       string `json:"endTime"`
-	Date          Date   `json:"date"`
-	EndDate       *Date  `json:"endDate,omitempty"`
-	ApplicantUnit string `json:"applicantUnit"`
-	UnitShort     string `json:"unitShort"`
-	Status        string `json:"status"`
-	StatusLabel   string `json:"statusLabel"`
+	Key         string `json:"key"`
+	AppID       int64  `json:"appId"`
+	Code        string `json:"code"`
+	FeatureID   string `json:"featureId"`
+	RoadName    string `json:"roadName"`
+	AtM         int    `json:"atM"`
+	VehicleType string `json:"vehicleType"`
+	Quantity    int    `json:"quantity"`
+	OccupyType  string `json:"occupyType"`
+	StartTime   string `json:"startTime"`
+	EndTime     string `json:"endTime"`
+	// Phase 点位阶段：ACTIVE=此刻正在占道，UPCOMING=30 分钟内即将占道
+	Phase         string    `json:"phase"`
+	StartAt       Timestamp `json:"startAt"`
+	EndAt         Timestamp `json:"endAt"`
+	Date          Date      `json:"date"`
+	EndDate       *Date     `json:"endDate,omitempty"`
+	ApplicantUnit string    `json:"applicantUnit"`
+	UnitShort     string    `json:"unitShort"`
+	Status        string    `json:"status"`
+	StatusLabel   string    `json:"statusLabel"`
 }
 
 // LiveRoadVO 路段此刻的着色（full / half / free）。
@@ -417,7 +421,8 @@ type LiveRoadVO struct {
 	Tone      string `json:"tone"`
 }
 
-// LiveMapVO 实时地图快照：服务器当前时刻 + 正在占道的点位 + 路段着色。
+// LiveMapVO 实时地图快照：服务器当前时刻 + 正在占道 / 即将占道的点位 + 路段着色。
+// 路段着色与 fullCount/halfCount/roadCount 只统计 ACTIVE 点位，UPCOMING 不改变道路状态。
 type LiveMapVO struct {
 	Now       Timestamp     `json:"now"`
 	Date      Date          `json:"date"`

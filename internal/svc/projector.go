@@ -250,27 +250,6 @@ func Project(raw *RawMap) (*Projection, error) {
 		point.PY = core.Round1(y)
 	}
 
-	// ---------------- 路名点位 → 最近路线 ----------------
-	lineNames := make(map[int64]label, len(labels))
-	lineNameDist := make(map[int64]float64, len(labels))
-	for _, item := range labels {
-		var nearest *LineShape
-		nearestDist := math.MaxFloat64
-		for _, line := range lines {
-			dist := distanceToLine(item.lng, item.lat, line.Pts, cosLat)
-			if dist < nearestDist {
-				nearestDist = dist
-				nearest = line
-			}
-		}
-		if nearest != nil && nearestDist <= labelMatchDegree {
-			if exist, ok := lineNameDist[nearest.ID]; !ok || nearestDist < exist {
-				lineNameDist[nearest.ID] = nearestDist
-				lineNames[nearest.ID] = item
-			}
-		}
-	}
-
 	// ---------------- 道路要素 ----------------
 	result := &Projection{
 		ViewW:        int(ViewW),
@@ -283,6 +262,7 @@ func Project(raw *RawMap) (*Projection, error) {
 	}
 
 	sortNo := 1
+	lineGeoms := make([][][2]float64, 0, len(lines))
 	for index, line := range lines {
 		length := lineLength(line.Pts)
 		if length < minRoadMeters {
@@ -290,9 +270,6 @@ func Project(raw *RawMap) (*Projection, error) {
 		}
 		projected := projectPoints(line.Pts, proj)
 		name := fmt.Sprintf("场内道路 %d", line.ID)
-		if item, ok := lineNames[line.ID]; ok {
-			name = item.name
-		}
 		var sumX, sumY float64
 		for _, pt := range projected {
 			sumX += pt[0]
@@ -319,6 +296,20 @@ func Project(raw *RawMap) (*Projection, error) {
 		}
 		sortNo++
 		result.Roads = append(result.Roads, road)
+		lineGeoms = append(lineGeoms, projected)
+	}
+
+	// 用源系统路名注记点给道路命名（多段同名路按从右到左、从上到下编号，详见 road_label_naming.go）。
+	labelPoints := make([]sourceLabel, 0, len(labels))
+	for _, item := range labels {
+		x, y := proj.view(item.lng, item.lat)
+		labelPoints = append(labelPoints, sourceLabel{Name: item.name, X: x, Y: y})
+	}
+	names := AssignRoadNames(result.Roads, lineGeoms, labelPoints, labelMatchDegree*proj.scale*metersPerLat)
+	for i, name := range names {
+		if name != "" {
+			result.Roads[i].Name = name
+		}
 	}
 
 	// 源系统没给路名注记的线段把名字落成「场内道路 N」，这里按空间关系绑到最近建筑上，
