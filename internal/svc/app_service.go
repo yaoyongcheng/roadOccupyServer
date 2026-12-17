@@ -389,6 +389,9 @@ func (s *ApplicationService) Update(ctx context.Context, id int64, req *Applicat
 // 驳回单作为留痕保留。这里显式拒绝 REJECTED，避免绕过前端把旧单状态改回待审批。
 func (s *ApplicationService) Submit(ctx context.Context, id int64, user *core.Principal) (core.ApplicationDetailVO, error) {
 	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
+		if app.OwnerID != user.ID {
+			return core.Forbidden("只能操作本人的申请")
+		}
 		if app.Status == core.StatusRejected {
 			return core.State("已驳回的申请不能重提，请用「一键新建」生成新单据")
 		}
@@ -410,6 +413,9 @@ func (s *ApplicationService) Submit(ctx context.Context, id int64, user *core.Pr
 // Withdraw 撤回申请（待审批 -> 草稿）。
 func (s *ApplicationService) Withdraw(ctx context.Context, id int64, user *core.Principal) (core.ApplicationDetailVO, error) {
 	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
+		if app.OwnerID != user.ID {
+			return core.Forbidden("只能操作本人的申请")
+		}
 		if app.Status != core.StatusPending {
 			return core.State("只有待审批的申请可以撤回")
 		}
