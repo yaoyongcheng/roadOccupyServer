@@ -67,14 +67,14 @@ func (v VehicleRequest) CountValue() int {
 }
 
 type ApplicationSaveRequest struct {
-	ApplicantUnit string           `json:"applicantUnit"`
-	Contact       string           `json:"contact"`
-	Phone         string           `json:"phone"`
-	Reason        string           `json:"reason"`
-	Purpose       string           `json:"purpose"`
-	ApplyDate     string           `json:"applyDate"`
+	ApplicantUnit string `json:"applicantUnit"`
+	Contact       string `json:"contact"`
+	Phone         string `json:"phone"`
+	Reason        string `json:"reason"`
+	Purpose       string `json:"purpose"`
+	ApplyDate     string `json:"applyDate"`
 	// ApplyEndDate 跨日时段的结束日期；不传表示当日单据。
-	ApplyEndDate string           `json:"applyEndDate"`
+	ApplyEndDate  string           `json:"applyEndDate"`
 	StartTime     string           `json:"startTime"`
 	EndTime       string           `json:"endTime"`
 	DefaultOccupy string           `json:"defaultOccupy"`
@@ -139,6 +139,11 @@ type ProfileUpdateRequest struct {
 	Phone string `json:"phone"`
 }
 
+// ReasonHistorySyncRequest 浏览器本地旧历史合并到服务端：items 按最新在前排列。
+type ReasonHistorySyncRequest struct {
+	Items []string `json:"items"`
+}
+
 type ResolveConflictRequest struct {
 	ApplicationIDs []FlexInt64 `json:"applicationIds"`
 }
@@ -164,7 +169,7 @@ type FieldError struct {
 }
 
 var (
-	phonePattern    = regexp.MustCompile(`^[0-9+\-]{6,20}$`)
+	phonePattern     = regexp.MustCompile(`^[0-9+\-]{6,20}$`)
 	startTimePattern = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d$`)
 	endTimePattern   = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d$|^24:00$`)
 	urlPattern       = regexp.MustCompile(`^https?://.+`)

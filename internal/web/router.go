@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"roadoccupy.local/server/internal/config"
@@ -24,6 +25,7 @@ type App struct {
 	Maps        *svc.MapService
 	Snapshots   *svc.MapSnapshotService
 	Credentials *svc.CredentialService
+	Reasons     *svc.ReasonHistoryService
 	Store       *data.Store
 }
 
@@ -58,10 +60,17 @@ func (a *App) Handler() http.Handler {
 	/* ------------------------------- 字典 ------------------------------- */
 	mux.HandleFunc("GET /api/meta", a.meta)
 
+	/* --------------------------- 申请原因历史（按用户） --------------------------- */
+	mux.HandleFunc("GET /api/reason-history", a.reasonHistory)
+	mux.HandleFunc("POST /api/reason-history/sync", a.syncReasonHistory)
+
 	/* ------------------------------- 占道申请 ------------------------------- */
 	mux.HandleFunc("GET /api/applications", a.listApplications)
 	mux.HandleFunc("POST /api/applications", requireRole(core.RoleLabor, a.createApplication))
 	mux.HandleFunc("POST /api/applications/manager-create", requireRole(core.RoleManager, a.createByManager))
+	// 批量查询接口（新增，不改变下方单查 / 列表接口的能力与语义）
+	mux.HandleFunc("GET /api/applications/batch", a.batchApplications)
+	mux.HandleFunc("GET /api/applications/day-details", a.applicationDayDetails)
 	mux.HandleFunc("GET /api/applications/{id}", a.applicationDetail)
 	mux.HandleFunc("PUT /api/applications/{id}", requireRole(core.RoleLabor, a.updateApplication))
 	mux.HandleFunc("POST /api/applications/{id}/submit", requireRole(core.RoleLabor, a.submitApplication))
@@ -92,6 +101,8 @@ func (a *App) Handler() http.Handler {
 	/* ------------------------------- 地图 ------------------------------- */
 	mux.HandleFunc("GET /api/map/site", a.mapSite)
 	mux.HandleFunc("GET /api/map/overview", a.mapOverview)
+	// 占道总图首屏批量接口：一次返回 overview + site + meta（原三个单接口保持不变）
+	mux.HandleFunc("GET /api/map/overview-bundle", a.mapOverviewBundle)
 	mux.HandleFunc("GET /api/map/live", a.mapLive)
 	mux.HandleFunc("GET /api/map/snapshot", a.mapSnapshot)
 	mux.HandleFunc("GET /api/map/snapshot/history", requireRole(core.RoleManager, a.mapSnapshotHistory))
@@ -254,7 +265,8 @@ func (a *App) updateProfile(w http.ResponseWriter, r *http.Request) {
 
 /* --------------------------------- 字典 --------------------------------- */
 
-func (a *App) meta(w http.ResponseWriter, r *http.Request) {
+// metaVO 组装字典常量：/api/meta 与总图批量接口共用同一份，避免两处漂移。
+func (a *App) metaVO() core.MetaVO {
 	occupyTypes := make([]core.EnumOptionVO, 0, 2)
 	for _, item := range core.OccupyTypes() {
 		occupyTypes = append(occupyTypes, core.EnumOptionVO{Value: string(item), Label: item.Label()})
@@ -269,7 +281,7 @@ func (a *App) meta(w http.ResponseWriter, r *http.Request) {
 			core.EnumOptionVO{Value: string(item), Label: item.Label()})
 	}
 	cfg := a.Cfg.Occupy
-	writeOK(w, r, core.MetaVO{
+	return core.MetaVO{
 		Purposes:               core.Purposes,
 		VehicleTypes:           core.VehicleTypes,
 		SafetyMeasures:         core.SafetyMeasures,
@@ -283,6 +295,39 @@ func (a *App) meta(w http.ResponseWriter, r *http.Request) {
 		MaxPhotos:              cfg.MaxPhotos,
 		ConflictOverlapMinutes: cfg.ConflictOverlapMinutes,
 		Deadline:               cfg.Deadline,
+	}
+}
+
+func (a *App) meta(w http.ResponseWriter, r *http.Request) {
+	writeOK(w, r, a.metaVO())
+}
+
+/* --------------------------- 申请原因历史（按用户） --------------------------- */
+
+// reasonHistory 当前登录用户最近使用的申请原因（最新在前，最多 5 条）。
+func (a *App) reasonHistory(w http.ResponseWriter, r *http.Request) {
+	principal := requirePrincipal(w, r)
+	if principal == nil {
+		return
+	}
+	handle(w, r, func() (any, error) {
+		return a.Reasons.List(r.Context(), principal)
+	})
+}
+
+// syncReasonHistory 把浏览器本地已有的原因历史合并到服务端（首次升级迁移）。
+func (a *App) syncReasonHistory(w http.ResponseWriter, r *http.Request) {
+	principal := requirePrincipal(w, r)
+	if principal == nil {
+		return
+	}
+	var req svc.ReasonHistorySyncRequest
+	if err := decodeBody(r, &req, false); err != nil {
+		badRequest(w, r)
+		return
+	}
+	handle(w, r, func() (any, error) {
+		return a.Reasons.Sync(r.Context(), principal, &req)
 	})
 }
 
@@ -326,9 +371,18 @@ func (a *App) listApplications(w http.ResponseWriter, r *http.Request) {
 	if sortName == "" {
 		sortName = "UPDATED_DESC"
 	}
+	excludeExpiredPending := false
+	if raw := strings.TrimSpace(query.Get("excludeExpiredPending")); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			badRequest(w, r)
+			return
+		}
+		excludeExpiredPending = parsed
+	}
 	handle(w, r, func() (any, error) {
 		return a.Apps.List(r.Context(), principal, statuses, query.Get("keyword"), query.Get("occupyType"),
-			date, dateScope, page, size, sortName, query.Get("scope"))
+			date, dateScope, page, size, sortName, query.Get("scope"), excludeExpiredPending)
 	})
 }
 
@@ -367,6 +421,46 @@ func (a *App) createByManager(w http.ResponseWriter, r *http.Request) {
 	}
 	handle(w, r, func() (any, error) {
 		return a.Apps.CreateByManager(r.Context(), &req, principal)
+	})
+}
+
+// batchApplications 批量取单据详情：GET /api/applications/batch?ids=1,2,3
+//
+// 与单查 Detail 同一套归属校验与装配逻辑：单张不存在 / 无权限只进 failed（code / message
+// 与单查接口一致），其它单据照常返回。ids 支持逗号分隔或重复参数，最大 100 个。
+func (a *App) batchApplications(w http.ResponseWriter, r *http.Request) {
+	principal := requirePrincipal(w, r)
+	if principal == nil {
+		return
+	}
+	ids, err := parseIDList(r.URL.Query()["ids"], maxBatchApplicationIDs)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	handle(w, r, func() (any, error) {
+		return a.Apps.BatchDetail(r.Context(), ids, principal)
+	})
+}
+
+// applicationDayDetails 按申请日期批量取开放单据详情：GET /api/applications/day-details?dates=...
+//
+// 替代旧前端「按日查列表 → 逐单查详情」的 N+1 请求链，筛选口径与旧流程一致：
+// 待审批 / 预审批 / 已审批，每天最多 50 条（UPDATED_DESC）。
+func (a *App) applicationDayDetails(w http.ResponseWriter, r *http.Request) {
+	principal := requirePrincipal(w, r)
+	if principal == nil {
+		return
+	}
+	query := r.URL.Query()
+	raw := append(append([]string{}, query["dates"]...), query["date"]...)
+	dates, err := parseDateList(raw, maxDayDetailDates)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	handle(w, r, func() (any, error) {
+		return a.Apps.DayDetails(r.Context(), dates, principal)
 	})
 }
 
@@ -707,28 +801,85 @@ func (a *App) mapSite(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (a *App) mapOverview(w http.ResponseWriter, r *http.Request) {
+type overviewQuery struct {
+	date         *core.Date
+	startTime    string
+	endTime      string
+	showConflict bool
+}
+
+// parseOverviewQuery 解析 /map/overview 与 /map/overview-bundle 共用的查询参数，
+// 保持两者对 date / startTime / endTime / showConflict 的默认值与校验完全一致。
+func (a *App) parseOverviewQuery(w http.ResponseWriter, r *http.Request) (overviewQuery, bool) {
 	principal := requirePrincipal(w, r)
 	if principal == nil {
-		return
+		return overviewQuery{}, false
 	}
 	date, ok := queryDate(w, r)
 	if !ok {
-		return
+		return overviewQuery{}, false
 	}
 	showConflict := principal.IsManager()
 	if raw := strings.TrimSpace(r.URL.Query().Get("showConflict")); raw != "" {
 		parsed, err := strconv.ParseBool(raw)
 		if err != nil {
 			badRequest(w, r)
-			return
+			return overviewQuery{}, false
 		}
 		showConflict = parsed
 	}
-	startTime := r.URL.Query().Get("startTime")
-	endTime := r.URL.Query().Get("endTime")
+	return overviewQuery{
+		date:         date,
+		startTime:    r.URL.Query().Get("startTime"),
+		endTime:      r.URL.Query().Get("endTime"),
+		showConflict: showConflict,
+	}, true
+}
+
+func (a *App) mapOverview(w http.ResponseWriter, r *http.Request) {
+	q, ok := a.parseOverviewQuery(w, r)
+	if !ok {
+		return
+	}
 	handle(w, r, func() (any, error) {
-		return a.Maps.Overview(r.Context(), date, startTime, endTime, showConflict)
+		return a.Maps.Overview(r.Context(), q.date, q.startTime, q.endTime, q.showConflict)
+	})
+}
+
+// mapOverviewBundle 占道总图首屏批量接口：
+// 一次请求返回 { overview, site, meta }，分别与 /api/map/overview、/api/map/site、/api/meta
+// 的 data 完全同构。overview 与 site 并发查询；参数 / 业务错误优先返回总图的错误，
+// 与旧流程里总图请求失败时的提示一致。
+func (a *App) mapOverviewBundle(w http.ResponseWriter, r *http.Request) {
+	q, ok := a.parseOverviewQuery(w, r)
+	if !ok {
+		return
+	}
+	handle(w, r, func() (any, error) {
+		var (
+			overview    *core.OverviewVO
+			site        *core.MapSiteVO
+			overviewErr error
+			siteErr     error
+			wg          sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			overview, overviewErr = a.Maps.Overview(r.Context(), q.date, q.startTime, q.endTime, q.showConflict)
+		}()
+		go func() {
+			defer wg.Done()
+			site, siteErr = a.Maps.Site(r.Context())
+		}()
+		wg.Wait()
+		if overviewErr != nil {
+			return nil, overviewErr
+		}
+		if siteErr != nil {
+			return nil, siteErr
+		}
+		return &core.OverviewBundleVO{Overview: overview, Site: site, Meta: a.metaVO()}, nil
 	})
 }
 
@@ -874,6 +1025,72 @@ func queryInt(raw string, fallback int) (int, error) {
 		return fallback, nil
 	}
 	return strconv.Atoi(value)
+}
+
+const (
+	maxBatchApplicationIDs = 100
+	maxDayDetailDates      = 14
+)
+
+// parseIDList 解析逗号分隔 / 重复参数的正整数 id 列表，去重且保持原顺序。
+func parseIDList(values []string, limit int) ([]int64, error) {
+	ids := make([]int64, 0, len(values))
+	seen := make(map[int64]bool, len(values))
+	for _, value := range values {
+		for _, part := range strings.Split(value, ",") {
+			raw := strings.TrimSpace(part)
+			if raw == "" {
+				continue
+			}
+			id, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || id <= 0 {
+				return nil, core.Invalid("ids 参数格式不正确")
+			}
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, core.Invalid("ids 不能为空")
+	}
+	if len(ids) > limit {
+		return nil, core.Invalid("一次最多查询 100 张单据")
+	}
+	return ids, nil
+}
+
+// parseDateList 解析逗号分隔 / 重复参数的日期列表，去重且保持原顺序。
+func parseDateList(values []string, limit int) ([]core.Date, error) {
+	dates := make([]core.Date, 0, len(values))
+	seen := make(map[string]bool, len(values))
+	for _, value := range values {
+		for _, part := range strings.Split(value, ",") {
+			raw := strings.TrimSpace(part)
+			if raw == "" {
+				continue
+			}
+			parsed, err := core.ParseDate(raw)
+			if err != nil {
+				return nil, core.Invalid("dates 参数格式不正确")
+			}
+			key := parsed.String()
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			dates = append(dates, parsed)
+		}
+	}
+	if len(dates) == 0 {
+		return nil, core.Invalid("dates 不能为空")
+	}
+	if len(dates) > limit {
+		return nil, core.Invalid("一次最多查询 14 个日期")
+	}
+	return dates, nil
 }
 
 func parseStatuses(values []string) ([]core.AppStatus, error) {

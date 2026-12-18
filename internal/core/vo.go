@@ -203,6 +203,19 @@ type WorkbenchSummaryVO struct {
 	ApprovedTomorrow int64 `json:"approvedTomorrow"`
 }
 
+// ApplicationBatchVO 批量详情查询结果：成功项按请求顺序返回，逐项失败原因与单查接口一致。
+// 与 ApproveBatchVO 同一套部分成功约定：某张单不存在 / 无权限只进 failed，不影响其它单据。
+type ApplicationBatchVO struct {
+	Items  []ApplicationDetailVO       `json:"items"`
+	Failed []ApplicationBatchFailureVO `json:"failed"`
+}
+
+type ApplicationBatchFailureVO struct {
+	ID      int64  `json:"id"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
 type ConflictGroupVO struct {
 	Key           string                 `json:"key"`
 	Date          Date                   `json:"date"`
@@ -316,19 +329,19 @@ type RoadStopVO struct {
 }
 
 type RoadApplicationVO struct {
-	ID            int64    `json:"id"`
-	Code          string   `json:"code"`
-	ApplicantUnit string   `json:"applicantUnit"`
+	ID            int64  `json:"id"`
+	Code          string `json:"code"`
+	ApplicantUnit string `json:"applicantUnit"`
 	// 单位四字别名（独立字段，展示与导出使用；applicantUnit 保留完整全称）
-	UnitShort     string   `json:"unitShort"`
-	Contact       string   `json:"contact"`
-	Phone         string   `json:"phone"`
-	Purpose       string   `json:"purpose"`
-	Reason        string   `json:"reason"`
-	OccupyType    string   `json:"occupyType"`
-	OccupyText    string   `json:"occupyText"`
-	Time          string   `json:"time"`
-	Vehicles      []string `json:"vehicles"`
+	UnitShort  string   `json:"unitShort"`
+	Contact    string   `json:"contact"`
+	Phone      string   `json:"phone"`
+	Purpose    string   `json:"purpose"`
+	Reason     string   `json:"reason"`
+	OccupyType string   `json:"occupyType"`
+	OccupyText string   `json:"occupyText"`
+	Time       string   `json:"time"`
+	Vehicles   []string `json:"vehicles"`
 	// 单据自己的申请时段（周期起点 → 结束日）：前端不能再按钟点反推，
 	// 老单据 ApplyDate 存的是占道当天、09:00 这类钟点会把日期算错一天。
 	ApplyDate    Date  `json:"applyDate"`
@@ -385,6 +398,15 @@ type OverviewVO struct {
 	PeriodText  string            `json:"periodText"`
 	Summary     OverviewSummaryVO `json:"summary"`
 	Roads       []RoadStateVO     `json:"roads"`
+}
+
+// OverviewBundleVO 占道总图首屏批量结果：一次请求返回总图 + 底图要素 + 字典。
+// 三个字段分别与 /api/map/overview、/api/map/site、/api/meta 的 data 完全同构，
+// 原有单接口保留不变，其它页面与旧调用方无需修改。
+type OverviewBundleVO struct {
+	Overview *OverviewVO `json:"overview"`
+	Site     *MapSiteVO  `json:"site"`
+	Meta     MetaVO      `json:"meta"`
 }
 
 // LivePointVO 实时地图上的一个占道点位：当前时刻正在占道（ACTIVE）
@@ -455,6 +477,11 @@ type CredentialSecretVO struct {
 	Account    string     `json:"account"`
 	Password   string     `json:"password"`
 	UpdatedAt  *Timestamp `json:"updatedAt,omitempty"`
+}
+
+// ReasonHistoryVO 当前用户最近使用的申请原因（最新在前，最多 5 条）。
+type ReasonHistoryVO struct {
+	Items []string `json:"items"`
 }
 
 /* -------------------------------- 分页 -------------------------------- */

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"roadoccupy.local/server/internal/core"
 )
@@ -22,23 +23,74 @@ const applicationColumns = `a.id, a.code, a.owner_id, a.applicant_unit,
 	a.approval_opinion, a.approval_action, a.adjust_note, a.created_at, a.updated_at`
 
 type AppFilter struct {
-	OwnerID         *int64
-	Statuses        []core.AppStatus
-	ApplyDate       *core.Date
-	OccupyType      string
-	Keyword         string
-	KeywordRoadIDs  []string
-	Sort            string
-	Page            int
-	Size            int
+	OwnerID        *int64
+	Statuses       []core.AppStatus
+	ApplyDate      *core.Date
+	OccupyType     string
+	Keyword        string
+	KeywordRoadIDs []string
+	Sort           string
+	Page           int
+	Size           int
+	// ExcludeExpiredPending 审批列表「待审批」档用：隐藏申请时段已经结束的
+	// PENDING / SITE_PENDING 单据（它们仍可在「全部」档按原状态查到）。
+	ExcludeExpiredPending bool
+	// Now 判断申请时段是否过期的当前时刻；为零值时取 time.Now()。
+	Now time.Time
+	// HasRoadScope / RoadScopeIDs 片区经理的管辖道路范围：只保留「第一条占道
+	// 道路」（occupy_segment 按 sort_no, id 排序的首段）落在这些道路上的申请。
+	// 同一张单跨多个片区时按首段道路归属唯一片区，其余片区的经理不可见；
+	// RoadScopeIDs 为空表示该账号未配置管辖道路，此时任何单据都不可见
+	// （而不是退化成查看全部）。
+	HasRoadScope bool
+	RoadScopeIDs []string
+}
+
+// applicationPeriodEndSQL 申请时段的结束时刻（固定收盘钟点 18:00）。
+//
+// 申请周期是「某日 18:00 → 次日 18:00」：
+//   - 新单（apply_end_date 有值）：apply_date 是周期起点日，结束日就是 apply_end_date；
+//   - 旧单（apply_end_date 为空）：apply_date 存的是占道日，18:00 之前开始的占道
+//     属于前一晚起的周期，结束日就是 apply_date 当天；18:00 及以后开始的结束日在次日。
+//
+// 与前端 cycleStartOf / shiftCycleWindow、后端 Slot/排序 occupyStartDateSQL 同口径。
+func applicationPeriodEndSQL() string {
+	return "timestamp(case when a.apply_end_date is not null then a.apply_end_date" +
+		" when a.start_time >= '18:00' then date_add(a.apply_date, interval 1 day)" +
+		" else a.apply_date end, '18:00:00')"
+}
+
+// formatFilterTime 统一把时刻格式化成 MySQL datetime 字符串（按本地时区，精确到秒）。
+func formatFilterTime(value time.Time) string {
+	if value.IsZero() {
+		value = time.Now()
+	}
+	return value.Format("2006-01-02 15:04:05")
 }
 
 func buildAppWhere(filter AppFilter) (string, []any) {
-	clauses := make([]string, 0, 6)
-	args := make([]any, 0, 12)
+	clauses := make([]string, 0, 7)
+	args := make([]any, 0, 16)
 	if filter.OwnerID != nil {
 		clauses = append(clauses, "a.owner_id = ?")
 		args = append(args, *filter.OwnerID)
+	}
+	// 片区经理管辖道路：只看申请单「第一条占道道路」的归属片区，
+	// 即使单据同时选了其他片区的道路，也只归第一条道路所属的片区经理。
+	// 与状态 / 关键字 / 日期等条件同处一条 WHERE，列表 total、分页和筛选共用。
+	if filter.HasRoadScope {
+		if len(filter.RoadScopeIDs) == 0 {
+			clauses = append(clauses, "1 = 0")
+		} else {
+			placeholders := make([]string, 0, len(filter.RoadScopeIDs))
+			for _, roadID := range filter.RoadScopeIDs {
+				placeholders = append(placeholders, "?")
+				args = append(args, roadID)
+			}
+			clauses = append(clauses,
+				"(select s_scope.feature_id from occupy_segment s_scope where s_scope.application_id = a.id order by s_scope.sort_no, s_scope.id limit 1) in ("+
+					strings.Join(placeholders, ", ")+")")
+		}
 	}
 	// 未指定状态时（列表「全部」Tab）把条件收敛到合法枚举内：
 	// 「全部」的条数必须恰好等于五个状态分别查询之和，历史脏值不能混进来。
@@ -57,6 +109,13 @@ func buildAppWhere(filter AppFilter) (string, []any) {
 	if filter.ApplyDate != nil {
 		clauses = append(clauses, "a.apply_date = ?")
 		args = append(args, string(*filter.ApplyDate))
+	}
+	// 审批列表「待审批」档：申请时段结束时间已过的待审批 / 预审批单不再出现在该档，
+	// 只在「全部」档按原状态展示；其它状态（已审批 / 已驳回）不受影响。
+	if filter.ExcludeExpiredPending {
+		clauses = append(clauses,
+			"not (a.status in (?, ?) and "+applicationPeriodEndSQL()+" < ?)")
+		args = append(args, string(core.StatusPending), string(core.StatusSitePending), formatFilterTime(filter.Now))
 	}
 	if strings.TrimSpace(filter.OccupyType) != "" {
 		clauses = append(clauses, "(a.default_occupy = ? or exists (select 1 from occupy_segment s where s.application_id = a.id and s.occupy_type = ?))")
@@ -351,9 +410,46 @@ func FindApplicationsByIDs(ctx context.Context, ex Ex, ids []int64) ([]*core.App
 	return apps, nil
 }
 
+// AreaManagerRoadIDs 读取片区经理名下管辖道路的 feature_id 列表（按 id 排序，结果稳定）。
+func AreaManagerRoadIDs(ctx context.Context, ex Ex, userID int64) ([]string, error) {
+	rows, err := ex.QueryContext(ctx,
+		`select feature_id from area_manager_road where user_id = ? order by feature_id`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make([]string, 0)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// CountApplications 按与 ListApplications 相同的 WHERE 条件统计总数。
+func CountApplications(ctx context.Context, ex Ex, filter AppFilter) (int64, error) {
+	where, args := buildAppWhere(filter)
+	var total int64
+	err := ex.QueryRowContext(ctx, "select count(*) from occupy_application a"+where, args...).Scan(&total)
+	return total, err
+}
+
 func CountApplicationsByStatus(ctx context.Context, ex Ex, status core.AppStatus) (int64, error) {
 	var total int64
 	err := ex.QueryRowContext(ctx, "select count(*) from occupy_application where status = ?", string(status)).Scan(&total)
+	return total, err
+}
+
+// CountActiveApplicationsByStatus 统计某状态下「申请时段尚未结束」的单据数：
+// 审批列表待审批档隐藏过期单后，Tab 文案里的待审批数量必须与列表口径一致。
+func CountActiveApplicationsByStatus(ctx context.Context, ex Ex, status core.AppStatus, now time.Time) (int64, error) {
+	var total int64
+	query := "select count(*) from occupy_application a where a.status = ? and " +
+		applicationPeriodEndSQL() + " >= ?"
+	err := ex.QueryRowContext(ctx, query, string(status), formatFilterTime(now)).Scan(&total)
 	return total, err
 }
 

@@ -3,6 +3,7 @@ package svc
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"strings"
 	"time"
 
@@ -70,6 +71,23 @@ func resolveListOwner(user *core.Principal, scope string) (*int64, error) {
 	return &owner, nil
 }
 
+// applyAreaManagerRoadScope 给片区经理的列表查询附加管辖道路范围：
+// 只保留「第一条占道道路」（按 sort_no, id 的首段）落在其管辖道路上的申请，
+// 跨片区单据归第一条道路所属片区；未配置道路时返回空集。
+// 场保部（MANAGER）与劳务不受影响，仍按原归属规则查询。
+func applyAreaManagerRoadScope(ctx context.Context, ex data.Ex, user *core.Principal, filter *data.AppFilter) error {
+	if user == nil || !user.IsAreaManager() {
+		return nil
+	}
+	ids, err := data.AreaManagerRoadIDs(ctx, ex, user.ID)
+	if err != nil {
+		return err
+	}
+	filter.HasRoadScope = true
+	filter.RoadScopeIDs = ids
+	return nil
+}
+
 // List 申请列表。
 //
 // 归属范围由 scope 显式决定（见 resolveListOwner），并且与状态、关键字、日期
@@ -77,7 +95,7 @@ func resolveListOwner(user *core.Principal, scope string) (*int64, error) {
 // 任何一页都不会越界。
 func (s *ApplicationService) List(ctx context.Context, user *core.Principal, statuses []core.AppStatus,
 	keyword, occupyType string, date *core.Date, dateScope string, page, size int,
-	sortName, scope string) (core.PageResult[core.ApplicationSummaryVO], error) {
+	sortName, scope string, excludeExpiredPending bool) (core.PageResult[core.ApplicationSummaryVO], error) {
 	ownerID, err := resolveListOwner(user, scope)
 	if err != nil {
 		return core.PageResult[core.ApplicationSummaryVO]{}, err
@@ -101,6 +119,11 @@ func (s *ApplicationService) List(ctx context.Context, user *core.Principal, sta
 		Page:           page,
 		Size:           size,
 	}
+	// 审批列表「待审批」档：申请时段已结束的待审批 / 预审批单只在「全部」档展示
+	if excludeExpiredPending {
+		filter.ExcludeExpiredPending = true
+		filter.Now = time.Now()
+	}
 	// 归属条件与状态/关键字/日期条件同一条 WHERE，分页只在这批数据里翻页
 	if ownerID != nil {
 		filter.OwnerID = ownerID
@@ -109,6 +132,10 @@ func (s *ApplicationService) List(ctx context.Context, user *core.Principal, sta
 	var apps []*core.Application
 	var total int64
 	if err := s.store.Read(ctx, func(ex data.Ex) error {
+		// 片区经理只看管辖道路上的申请；范围条件与状态/关键字/日期一起落在同一 WHERE
+		if err := applyAreaManagerRoadScope(ctx, ex, user, &filter); err != nil {
+			return err
+		}
 		loaded, count, err := data.ListApplications(ctx, ex, filter)
 		if err != nil {
 			return err
@@ -155,28 +182,155 @@ func (s *ApplicationService) List(ctx context.Context, user *core.Principal, sta
 func (s *ApplicationService) Detail(ctx context.Context, id int64, user *core.Principal, mineOnly bool) (core.ApplicationDetailVO, error) {
 	var vo core.ApplicationDetailVO
 	err := s.store.Read(ctx, func(ex data.Ex) error {
-		app, _, err := s.loadApp(ctx, ex, id)
-		if err != nil {
-			return err
-		}
-		if !canAccessApplication(user, app.OwnerID) {
-			return core.Forbidden("无权查看他人的申请")
-		}
-		complaints, err := s.loadComplaints(ctx, ex, app.ID)
-		if err != nil {
-			return err
-		}
-		hits := make([]core.ConflictHitVO, 0)
-		if user.IsApprover() && app.Status.IsOpen() {
-			hits, err = s.hitsOf(ctx, ex, app)
-			if err != nil {
-				return err
-			}
-		}
-		vo, err = s.mapper.ToDetail(ctx, app, complaints, hits, user)
+		var err error
+		vo, err = s.detailInTx(ctx, ex, id, user, nil)
 		return err
 	})
 	return vo, err
+}
+
+// detailCache 批量查询时复用各日期的开放单据候选池，避免同批次每张单重复查同一天的数据。
+type detailCache map[core.Date][]*core.Application
+
+// detailInTx 在给定只读事务内装配单张详情，口径与 Detail 完全一致。
+// cache 只有批量接口会传入；单查传 nil 时走原有 hitsOf，行为不变。
+func (s *ApplicationService) detailInTx(ctx context.Context, ex data.Ex, id int64, user *core.Principal, cache detailCache) (core.ApplicationDetailVO, error) {
+	app, _, err := s.loadApp(ctx, ex, id)
+	if err != nil {
+		return core.ApplicationDetailVO{}, err
+	}
+	if !canAccessApplication(user, app.OwnerID) {
+		return core.ApplicationDetailVO{}, core.Forbidden("无权查看他人的申请")
+	}
+	complaints, err := s.loadComplaints(ctx, ex, app.ID)
+	if err != nil {
+		return core.ApplicationDetailVO{}, err
+	}
+	hits := make([]core.ConflictHitVO, 0)
+	if user.IsApprover() && app.Status.IsOpen() {
+		if cache != nil {
+			hits, err = s.hitsOfCached(ctx, ex, app, cache)
+		} else {
+			hits, err = s.hitsOf(ctx, ex, app)
+		}
+		if err != nil {
+			return core.ApplicationDetailVO{}, err
+		}
+	}
+	return s.mapper.ToDetail(ctx, app, complaints, hits, user)
+}
+
+// hitsOfCached 与 hitsOf 同口径：跨日单据合并覆盖到的每天的候选池；
+// 区别只是把每天的池子记进 cache，供同一批次的其它单据复用。
+func (s *ApplicationService) hitsOfCached(ctx context.Context, ex data.Ex, app *core.Application,
+	cache detailCache) ([]core.ConflictHitVO, error) {
+	dates := slotDates(app)
+	groups := make([][]*core.Application, 0, len(dates))
+	for _, date := range dates {
+		pool, ok := cache[date]
+		if !ok {
+			loaded, err := data.FindApplicationsByDateAndStatuses(ctx, ex, date, OpenStatuses())
+			if err != nil {
+				return nil, err
+			}
+			cache[date] = loaded
+			pool = loaded
+		}
+		groups = append(groups, pool)
+	}
+	return s.conflict.HitsIn(ctx, app, mergePools(groups...))
+}
+
+// BatchDetail 批量取单据详情：一个只读事务内按 ids 顺序逐单装配，响应结构与单查详情同构。
+// 单张不存在 / 无权限只记入 failed（code / message 与单查接口完全一致），不影响其它单据。
+func (s *ApplicationService) BatchDetail(ctx context.Context, ids []int64, user *core.Principal) (core.ApplicationBatchVO, error) {
+	out := core.ApplicationBatchVO{
+		Items:  make([]core.ApplicationDetailVO, 0, len(ids)),
+		Failed: make([]core.ApplicationBatchFailureVO, 0),
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	cache := detailCache{}
+	err := s.store.Read(ctx, func(ex data.Ex) error {
+		for _, id := range ids {
+			vo, err := s.detailInTx(ctx, ex, id, user, cache)
+			if err != nil {
+				if apiErr, ok := err.(*core.ApiError); ok {
+					out.Failed = append(out.Failed, core.ApplicationBatchFailureVO{
+						ID:      id,
+						Code:    apiErr.Code.Code,
+						Message: apiErr.Message,
+					})
+					continue
+				}
+				return err
+			}
+			out.Items = append(out.Items, vo)
+		}
+		return nil
+	})
+	if err != nil {
+		return core.ApplicationBatchVO{}, err
+	}
+	return out, nil
+}
+
+// DayDetails 按申请日期批量取开放单据的完整详情，替代「先查列表拿 id 再逐单查详情」的 N+1 流程。
+// 筛选口径与旧前端 ensureDayDetails 完全一致：状态 PENDING / SITE_PENDING / APPROVED，
+// 每个日期最多 50 条、按更新时间倒序；劳务账号仍由 resolveListOwner 收口到本人单据。
+func (s *ApplicationService) DayDetails(ctx context.Context, dates []core.Date, user *core.Principal) (core.ApplicationBatchVO, error) {
+	ownerID, err := resolveListOwner(user, "")
+	if err != nil {
+		return core.ApplicationBatchVO{}, err
+	}
+	out := core.ApplicationBatchVO{
+		Items:  make([]core.ApplicationDetailVO, 0),
+		Failed: make([]core.ApplicationBatchFailureVO, 0),
+	}
+	if len(dates) == 0 {
+		return out, nil
+	}
+	cache := detailCache{}
+	err = s.store.Read(ctx, func(ex data.Ex) error {
+		for index := range dates {
+			date := dates[index]
+			filter := data.AppFilter{
+				Statuses:  OpenStatuses(),
+				ApplyDate: &date,
+				Sort:      "UPDATED_DESC",
+				Page:      0,
+				Size:      50,
+			}
+			if ownerID != nil {
+				filter.OwnerID = ownerID
+			}
+			apps, _, err := data.ListApplications(ctx, ex, filter)
+			if err != nil {
+				return err
+			}
+			for _, app := range apps {
+				vo, err := s.detailInTx(ctx, ex, app.ID, user, cache)
+				if err != nil {
+					if apiErr, ok := err.(*core.ApiError); ok {
+						out.Failed = append(out.Failed, core.ApplicationBatchFailureVO{
+							ID:      app.ID,
+							Code:    apiErr.Code.Code,
+							Message: apiErr.Message,
+						})
+						continue
+					}
+					return err
+				}
+				out.Items = append(out.Items, vo)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return core.ApplicationBatchVO{}, err
+	}
+	return out, nil
 }
 
 // Conflicts 本单的冲突命中列表。
@@ -200,31 +354,54 @@ func (s *ApplicationService) Conflicts(ctx context.Context, id int64, user *core
 }
 
 // WorkbenchSummary 工作台指标：待审批、冲突申请、今日/明日已审批。
+// 片区经理的统计同样按管辖道路收口，保证「待审批（N）」与列表里的实际张数一致。
 func (s *ApplicationService) WorkbenchSummary(ctx context.Context, user *core.Principal) (core.WorkbenchSummaryVO, error) {
 	var vo core.WorkbenchSummaryVO
 	err := s.store.Read(ctx, func(ex data.Ex) error {
+		scopeFilter := data.AppFilter{}
+		if err := applyAreaManagerRoadScope(ctx, ex, user, &scopeFilter); err != nil {
+			return err
+		}
+
 		// 待审批数按「当前账号要处理的那一级」统计：
 		// 片区经理看 PENDING，场保部看 SITE_PENDING。
 		pendingStatus := core.StatusPending
 		if user.IsManager() {
 			pendingStatus = core.StatusSitePending
 		}
-		pending, err := data.CountApplicationsByStatus(ctx, ex, pendingStatus)
+		now := time.Now()
+		pending, err := data.CountApplications(ctx, ex, data.AppFilter{
+			Statuses:              []core.AppStatus{pendingStatus},
+			ExcludeExpiredPending: true,
+			Now:                   now,
+			HasRoadScope:          scopeFilter.HasRoadScope,
+			RoadScopeIDs:          scopeFilter.RoadScopeIDs,
+		})
 		if err != nil {
 			return err
 		}
-		today := core.DateOf(time.Now())
-		approvedToday, err := data.CountApplicationsByDateAndStatus(ctx, ex, today, core.StatusApproved)
+		today := core.DateOf(now)
+		approvedFilter := data.AppFilter{
+			Statuses:     []core.AppStatus{core.StatusApproved},
+			ApplyDate:    &today,
+			HasRoadScope: scopeFilter.HasRoadScope,
+			RoadScopeIDs: scopeFilter.RoadScopeIDs,
+		}
+		approvedToday, err := data.CountApplications(ctx, ex, approvedFilter)
 		if err != nil {
 			return err
 		}
 		// 劳务端改为申请当天，这里统计当天已审批的单据（JSON 字段名保持不变）
-		approvedTomorrow, err := data.CountApplicationsByDateAndStatus(ctx, ex, today, core.StatusApproved)
+		approvedTomorrow, err := data.CountApplications(ctx, ex, approvedFilter)
 		if err != nil {
 			return err
 		}
 
-		filter := data.AppFilter{Statuses: []core.AppStatus{core.StatusPending, core.StatusSitePending}}
+		filter := data.AppFilter{
+			Statuses:     []core.AppStatus{core.StatusPending, core.StatusSitePending},
+			HasRoadScope: scopeFilter.HasRoadScope,
+			RoadScopeIDs: scopeFilter.RoadScopeIDs,
+		}
 		if !user.IsApprover() {
 			owner := user.ID
 			filter.OwnerID = &owner
@@ -311,6 +488,8 @@ func (s *ApplicationService) Create(ctx context.Context, req *ApplicationSaveReq
 		if err := s.saveChildren(ctx, ex, app, 0, true); err != nil {
 			return err
 		}
+		// 保存 / 提交成功后记入当前用户的申请原因历史（失败不影响主流程）
+		rememberReason(ctx, ex, user.ID, app.Reason, now)
 
 		hits, err := s.hitsIfOpen(ctx, ex, app)
 		if err != nil {
@@ -368,6 +547,8 @@ func (s *ApplicationService) Update(ctx context.Context, id int64, req *Applicat
 		if err := s.saveApp(ctx, ex, app, historyBase, true); err != nil {
 			return err
 		}
+		// 保存草稿 / 提交修改成功后刷新当前用户的申请原因历史
+		rememberReason(ctx, ex, user.ID, app.Reason, now)
 
 		complaints, err := s.loadComplaints(ctx, ex, app.ID)
 		if err != nil {
@@ -388,7 +569,7 @@ func (s *ApplicationService) Update(ctx context.Context, id int64, req *Applicat
 // 已驳回单据不再支持「原地重提」（同 Update 的口径）：再申请走「一键新建」生成新单，
 // 驳回单作为留痕保留。这里显式拒绝 REJECTED，避免绕过前端把旧单状态改回待审批。
 func (s *ApplicationService) Submit(ctx context.Context, id int64, user *core.Principal) (core.ApplicationDetailVO, error) {
-	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
+	vo, err := s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
 		if app.OwnerID != user.ID {
 			return core.Forbidden("只能操作本人的申请")
 		}
@@ -408,6 +589,23 @@ func (s *ApplicationService) Submit(ctx context.Context, id int64, user *core.Pr
 		app.History = append(app.History, historyEntry("提交申请", user, nil, now))
 		return nil
 	}, true, conflictsAlways)
+	if err != nil {
+		return vo, err
+	}
+	// 直接调用提交接口时同样记入申请原因历史
+	if err := s.store.Write(ctx, func(ex data.Ex) error {
+		return data.RecordReasonHistory(ctx, ex, user.ID, vo.Reason, time.Now())
+	}); err != nil {
+		log.Printf("记录申请原因历史失败 userId=%d：%v", user.ID, err)
+	}
+	return vo, nil
+}
+
+// rememberReason 在业务事务内记录申请原因历史；历史写入失败只记日志，不影响申请保存 / 提交。
+func rememberReason(ctx context.Context, ex data.Ex, userID int64, reason string, now time.Time) {
+	if err := data.RecordReasonHistory(ctx, ex, userID, reason, now); err != nil {
+		log.Printf("记录申请原因历史失败 userId=%d：%v", userID, err)
+	}
 }
 
 // Withdraw 撤回申请（待审批 -> 草稿）。
@@ -1028,8 +1226,8 @@ func (s *ApplicationService) validateBody(ctx context.Context, req *ApplicationS
 	if err != nil {
 		return core.Invalid("申请日期格式不正确，应为 yyyy-MM-dd")
 	}
-	// 申请周期校验与前端 shiftDateIssue 同口径：18:00 前「昨天的周期」仍在可申请范围内
-	// （结束日 16:00 关闭），18:00 之后只能从今天起选；未来日期不做上限，沿用既有宽松策略。
+	// 申请周期校验与前端 shiftDateIssue 同口径：18:00 前「昨天的周期」仍在可申请范围内，
+	// 18:00 之后只能从今天起选；未来日期不做上限，沿用既有宽松策略。
 	if checkDateWindow {
 		if issue := shiftDateIssue(applyDate, time.Now()); issue != "" {
 			return core.Invalid(issue)
@@ -1154,7 +1352,7 @@ func (s *ApplicationService) validateBody(ctx context.Context, req *ApplicationS
 	if user.IsApprover() {
 		return nil
 	}
-	// 劳务端规则：申请周期按 shiftDateIssue 放行（含 16:00 前可申请的昨日周期），
+	// 劳务端规则：申请周期按 shiftDateIssue 放行（含 18:00 前的昨日周期），
 	// 未来日期不限；申请的道路段数不做上限限制。
 	return nil
 }

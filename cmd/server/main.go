@@ -59,6 +59,7 @@ func main() {
 		Maps:        svc.NewMapService(store, roads, sourceMap, snapshots, conflict),
 		Snapshots:   snapshots,
 		Credentials: credentials,
+		Reasons:     svc.NewReasonHistoryService(store),
 		Store:       store,
 	}
 

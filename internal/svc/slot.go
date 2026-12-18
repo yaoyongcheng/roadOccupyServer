@@ -41,15 +41,9 @@ func shiftEarliestDate(now time.Time) core.Date {
 	return prevDate(today)
 }
 
-// shiftClosed 周期在「结束日当天 16:00」关闭。
-//
-// 周期起点是 date，结束日是 date 的次日；只有当结束日正好是今天时才有这个关闭点，
-// 其余周期（今天起、明天起）都还开着。与前端 isShiftClosed 同口径。
-func shiftClosed(date core.Date, now time.Time) bool {
-	if nextDate(date) != core.DateOf(now) {
-		return false
-	}
-	return now.Hour() >= 16
+// shiftClosed 周期不再按 16:00 关闭（保留函数兼容旧调用，始终返回 false）。
+func shiftClosed(_ core.Date, _ time.Time) bool {
+	return false
 }
 
 // shiftDateIssue 申请周期能不能提交：空串表示可申请，否则返回给用户看的文案。
@@ -60,9 +54,6 @@ func shiftDateIssue(date core.Date, now time.Time) string {
 			return "已过 18:00，请选择下一个周期"
 		}
 		return "不能选择更早的周期"
-	}
-	if shiftClosed(date, now) {
-		return "已过 16:00，请选择下一个周期"
 	}
 	return ""
 }
