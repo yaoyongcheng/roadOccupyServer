@@ -99,9 +99,10 @@ func (s *MapService) Live(ctx context.Context, now time.Time) (*core.LiveMapVO, 
 	}
 	states := make([]core.LiveRoadVO, 0, len(busy))
 	result := &core.LiveMapVO{
-		Now:    core.Timestamp{Time: now},
-		Date:   core.DateOf(now),
-		Points: points,
+		Now:          core.Timestamp{Time: now},
+		Date:         core.DateOf(now),
+		Points:       points,
+		MapUpdatedAt: s.snapshots.CurrentFetchedAt(ctx),
 	}
 	for _, road := range roads {
 		if !busy[road.FeatureID] {

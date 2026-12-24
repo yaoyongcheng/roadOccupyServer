@@ -1,6 +1,9 @@
 package core
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 /* --------------------------------- 枚举 --------------------------------- */
 
@@ -11,6 +14,9 @@ const (
 	// RoleAreaManager 片区经理：只负责第一级审批，通过后转场保部
 	RoleAreaManager Role = "AREA_MANAGER"
 	RoleManager     Role = "MANAGER"
+	// RoleSuperAdmin 管理台专属超级管理员：只能从管理台登录页登录，
+	// 仅可访问 /api/admin/* 管理台接口，不参与任何占道申请 / 审批业务。
+	RoleSuperAdmin Role = "SUPER_ADMIN"
 )
 
 func (r Role) Label() string {
@@ -23,6 +29,8 @@ func (r Role) Label() string {
 		return "项目管理人员"
 	case RoleManager:
 		return "项目管理人员"
+	case RoleSuperAdmin:
+		return "超级管理员"
 	}
 	return string(r)
 }
@@ -138,10 +146,10 @@ func ComplaintStatuses() []ComplaintStatus {
 type ApprovalAction string
 
 const (
-	ActionApprove         ApprovalAction = "APPROVE"
-	ActionReject          ApprovalAction = "REJECT"
+	ActionApprove          ApprovalAction = "APPROVE"
+	ActionReject           ApprovalAction = "REJECT"
 	ActionApproveAfterEdit ApprovalAction = "APPROVE_AFTER_EDIT"
-	ActionCancel          ApprovalAction = "CANCEL"
+	ActionCancel           ApprovalAction = "CANCEL"
 )
 
 func (a ApprovalAction) Label() string {
@@ -167,13 +175,13 @@ type User struct {
 	Name         string
 	Unit         string
 	// UnitShort 单位四字别名（sys_user 维护，作为单位别名的权威来源，不覆盖 Unit 全称）
-	UnitShort    string
-	Phone        string
-	Title        string
-	Role         Role
-	Enabled      bool
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	UnitShort string
+	Phone     string
+	Title     string
+	Role      Role
+	Enabled   bool
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
 type Road struct {
@@ -203,7 +211,9 @@ type Application struct {
 	Phone         string
 	Reason        string
 	Purpose       string
-	ApplyDate     Date
+	// DistrictID 占道区域（road_district.id）；nil 表示历史单据或未选择区域。
+	DistrictID *int64
+	ApplyDate  Date
 	// ApplyEndDate 为跨日时段的结束日期；为空表示当日单据，按 ApplyDate + EndTime 计算。
 	ApplyEndDate  *Date
 	StartTime     string
@@ -212,8 +222,8 @@ type Application struct {
 	Status        AppStatus
 	Source        OccupySource
 
-	Remark          *string
-	SubmittedAt     *Timestamp
+	Remark      *string
+	SubmittedAt *Timestamp
 	// 片区经理审批（第一级）
 	AreaApproverID   *int64
 	AreaApproverName *string
@@ -286,25 +296,25 @@ type ApplicationHistory struct {
 }
 
 type Complaint struct {
-	ID             int64
-	ApplicationID  int64
-	AppCode        string
-	OwnerID        int64
-	ApplicantUnit  string
-	Contact        string
-	Phone          string
-	RoadText       string
-	OccupyDate     Date
-	StartTime      string
-	EndTime        string
-	Reason         string
-	Status         ComplaintStatus
-	CreatedAt      time.Time
+	ID              int64
+	ApplicationID   int64
+	AppCode         string
+	OwnerID         int64
+	ApplicantUnit   string
+	Contact         string
+	Phone           string
+	RoadText        string
+	OccupyDate      Date
+	StartTime       string
+	EndTime         string
+	Reason          string
+	Status          ComplaintStatus
+	CreatedAt       time.Time
 	ReplyOperatorID *int64
-	ReplyOperator  *string
-	ReplyDept      *string
-	ReplyAt        *Timestamp
-	ReplyOpinion   *string
+	ReplyOperator   *string
+	ReplyDept       *string
+	ReplyAt         *Timestamp
+	ReplyOpinion    *string
 
 	Photos []ComplaintPhoto
 }
@@ -338,16 +348,20 @@ func (a *Application) TypeOn(featureID string) (OccupyType, bool) {
 
 // Principal 登录用户上下文。
 type Principal struct {
-	ID      int64
-	Account string
-	Name    string
-	Unit    string
-	Phone   string
-	Title   string
-	Role    Role
+	ID        int64
+	Account   string
+	Name      string
+	Unit      string
+	UnitShort string
+	Phone     string
+	Title     string
+	Role      Role
 }
 
 func (p *Principal) IsManager() bool { return p != nil && p.Role == RoleManager }
+
+// IsSuperAdmin 管理台专属超级管理员（仅管理台登录页可登录，仅可访问管理台接口）
+func (p *Principal) IsSuperAdmin() bool { return p != nil && p.Role == RoleSuperAdmin }
 
 // IsAreaManager 片区经理：负责第一级审批（PENDING -> SITE_PENDING）
 func (p *Principal) IsAreaManager() bool { return p != nil && p.Role == RoleAreaManager }
@@ -355,3 +369,21 @@ func (p *Principal) IsAreaManager() bool { return p != nil && p.Role == RoleArea
 // IsApprover 可以参与审批的角色（片区经理 / 场保部管理员），
 // 与「劳务分包」相对；数据可见范围、详情访问都按它放行。
 func (p *Principal) IsApprover() bool { return p.IsManager() || p.IsAreaManager() }
+
+// GeneralSubcontractorUnit 「通用分包」账号的单位标识：这类劳务账号只可查看，
+// 不允许撤回申请（与普通劳务分包区分）。
+const GeneralSubcontractorUnit = "通用分包"
+
+// IsGeneralSubcontractor 是否为「通用分包」劳务人员：按单位全称 / 四字别名 / 姓名任一命中判断，
+// 角色必须是劳务分包（LABOR），审批角色即使单位同名也不受此限制。
+func (p *Principal) IsGeneralSubcontractor() bool {
+	if p == nil || p.Role != RoleLabor {
+		return false
+	}
+	for _, value := range []string{p.Unit, p.UnitShort, p.Name} {
+		if strings.Contains(strings.TrimSpace(value), GeneralSubcontractorUnit) {
+			return true
+		}
+	}
+	return false
+}

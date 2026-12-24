@@ -3,9 +3,9 @@ package svc
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"log"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -208,6 +208,29 @@ func (s *MapSnapshotService) Status(ctx context.Context) (*core.MapSnapshotVO, e
 	return &vo, err
 }
 
+// Version 当前地图快照的轻量版本信息（只读主表，不加载要素与预览图 BLOB）。
+func (s *MapSnapshotService) Version(ctx context.Context) (*core.MapVersionVO, error) {
+	row, err := s.currentRow(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if row == nil {
+		return &core.MapVersionVO{}, nil
+	}
+	fetched := row.FetchedAt
+	return &core.MapVersionVO{SnapshotID: row.ID, UpdatedAt: &fetched}, nil
+}
+
+// CurrentFetchedAt 当前快照的同步时间；没有快照返回 nil。
+func (s *MapSnapshotService) CurrentFetchedAt(ctx context.Context) *core.Timestamp {
+	row, err := s.currentRow(ctx)
+	if err != nil || row == nil {
+		return nil
+	}
+	fetched := row.FetchedAt
+	return &fetched
+}
+
 // Picture 当前快照的预览截图；没有则 nil。
 func (s *MapSnapshotService) Picture(ctx context.Context) (*data.PictureRow, error) {
 	row, err := s.currentRow(ctx)
@@ -215,6 +238,14 @@ func (s *MapSnapshotService) Picture(ctx context.Context) (*data.PictureRow, err
 		return nil, err
 	}
 	return s.pictureOf(ctx, row.ID)
+}
+
+// PictureFor 指定快照的预览截图；没有则 nil（管理台查看历史版本预览图）。
+func (s *MapSnapshotService) PictureFor(ctx context.Context, snapshotID int64) (*data.PictureRow, error) {
+	if snapshotID <= 0 {
+		return nil, nil
+	}
+	return s.pictureOf(ctx, snapshotID)
 }
 
 // History 历史快照列表（按 id 倒序，最多 10 条），便于回滚。
@@ -527,4 +558,3 @@ func intPointer(value int) *int {
 	copied := value
 	return &copied
 }
-

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
@@ -26,6 +27,8 @@ type App struct {
 	Snapshots   *svc.MapSnapshotService
 	Credentials *svc.CredentialService
 	Reasons     *svc.ReasonHistoryService
+	Admin       *svc.AdminService
+	MapEditor   *svc.MapEditorService
 	Store       *data.Store
 }
 
@@ -71,6 +74,8 @@ func (a *App) Handler() http.Handler {
 	// 批量查询接口（新增，不改变下方单查 / 列表接口的能力与语义）
 	mux.HandleFunc("GET /api/applications/batch", a.batchApplications)
 	mux.HandleFunc("GET /api/applications/day-details", a.applicationDayDetails)
+	// 当前用户申请表单历史填写记录（申请单位 / 联系人 / 联系电话模糊匹配候选项）
+	mux.HandleFunc("GET /api/applications/field-history", a.applicationFieldHistory)
 	mux.HandleFunc("GET /api/applications/{id}", a.applicationDetail)
 	mux.HandleFunc("PUT /api/applications/{id}", requireRole(core.RoleLabor, a.updateApplication))
 	mux.HandleFunc("POST /api/applications/{id}/submit", requireRole(core.RoleLabor, a.submitApplication))
@@ -100,11 +105,14 @@ func (a *App) Handler() http.Handler {
 
 	/* ------------------------------- 地图 ------------------------------- */
 	mux.HandleFunc("GET /api/map/site", a.mapSite)
+	// 移动端新建申请「占道区域」选项（片区 + 道路范围，交界道路可归属多个片区）
+	mux.HandleFunc("GET /api/map/districts", a.mapDistricts)
 	mux.HandleFunc("GET /api/map/overview", a.mapOverview)
 	// 占道总图首屏批量接口：一次返回 overview + site + meta（原三个单接口保持不变）
 	mux.HandleFunc("GET /api/map/overview-bundle", a.mapOverviewBundle)
 	mux.HandleFunc("GET /api/map/live", a.mapLive)
 	mux.HandleFunc("GET /api/map/snapshot", a.mapSnapshot)
+	mux.HandleFunc("GET /api/map/version", a.mapVersion)
 	mux.HandleFunc("GET /api/map/snapshot/history", requireRole(core.RoleManager, a.mapSnapshotHistory))
 	mux.HandleFunc("GET /api/map/picture", a.mapPicture)
 	mux.HandleFunc("POST /api/map/snapshot/sync", requireRole(core.RoleManager, a.mapSnapshotSync))
@@ -116,6 +124,68 @@ func (a *App) Handler() http.Handler {
 		requireRole(core.RoleManager, a.credentialStatus))
 	mux.HandleFunc("GET /api/integrations/credentials/{systemCode}/secret",
 		requireRole(core.RoleManager, a.revealCredential))
+
+	/* -------------------- 管理员桌面管理台（仅超级管理员） -------------------- */
+	// 账号管理
+	mux.HandleFunc("GET /api/admin/accounts", requireRole(core.RoleSuperAdmin, a.adminListAccounts))
+	mux.HandleFunc("POST /api/admin/accounts", requireRole(core.RoleSuperAdmin, a.adminCreateAccount))
+	mux.HandleFunc("PUT /api/admin/accounts/{id}", requireRole(core.RoleSuperAdmin, a.adminUpdateAccount))
+	mux.HandleFunc("POST /api/admin/accounts/{id}/status",
+		requireRole(core.RoleSuperAdmin, a.adminSetAccountStatus))
+	mux.HandleFunc("DELETE /api/admin/accounts/{id}", requireRole(core.RoleSuperAdmin, a.adminDeleteAccount))
+	mux.HandleFunc("GET /api/admin/authorizations", requireRole(core.RoleSuperAdmin, a.adminAuthorizations))
+	mux.HandleFunc("PUT /api/admin/accounts/{id}/permissions",
+		requireRole(core.RoleSuperAdmin, a.adminUpdateAccountPermissions))
+	// 权限管理
+	mux.HandleFunc("GET /api/admin/permissions", requireRole(core.RoleSuperAdmin, a.adminPermissionConfig))
+	mux.HandleFunc("GET /api/admin/roles", requireRole(core.RoleSuperAdmin, a.adminRoles))
+	mux.HandleFunc("POST /api/admin/roles", requireRole(core.RoleSuperAdmin, a.adminCreateRole))
+	mux.HandleFunc("DELETE /api/admin/roles/{code}", requireRole(core.RoleSuperAdmin, a.adminDeleteRole))
+	mux.HandleFunc("PUT /api/admin/roles/{code}/permissions",
+		requireRole(core.RoleSuperAdmin, a.adminUpdateRolePermissions))
+	// 申请流程节点管理
+	mux.HandleFunc("GET /api/admin/flow/nodes", requireRole(core.RoleSuperAdmin, a.adminProcessNodes))
+	mux.HandleFunc("POST /api/admin/flow/nodes", requireRole(core.RoleSuperAdmin, a.adminCreateProcessNode))
+	mux.HandleFunc("POST /api/admin/flow/nodes/reorder",
+		requireRole(core.RoleSuperAdmin, a.adminReorderProcessNodes))
+	mux.HandleFunc("PUT /api/admin/flow/nodes/{id}", requireRole(core.RoleSuperAdmin, a.adminUpdateProcessNode))
+	mux.HandleFunc("POST /api/admin/flow/nodes/{id}/status",
+		requireRole(core.RoleSuperAdmin, a.adminSetProcessNodeStatus))
+	mux.HandleFunc("DELETE /api/admin/flow/nodes/{id}", requireRole(core.RoleSuperAdmin, a.adminDeleteProcessNode))
+	// 地图管理
+	mux.HandleFunc("GET /api/admin/maps", requireRole(core.RoleSuperAdmin, a.adminMapConfig))
+	mux.HandleFunc("GET /api/admin/maps/versions", requireRole(core.RoleSuperAdmin, a.adminMapVersions))
+	mux.HandleFunc("GET /api/admin/maps/versions/{id}/picture",
+		requireRole(core.RoleSuperAdmin, a.adminMapVersionPicture))
+	mux.HandleFunc("GET /api/admin/maps/updates", requireRole(core.RoleSuperAdmin, a.adminMapUpdates))
+	mux.HandleFunc("POST /api/admin/maps/sync", requireRole(core.RoleSuperAdmin, a.adminSyncMap))
+	// 地图编辑器（工地数字地图管理云平台）：免登录会话 + 同源静态资源代理
+	mux.HandleFunc("GET /api/admin/map-editor/launch", requireRole(core.RoleSuperAdmin, a.adminMapEditorLaunch))
+	mux.HandleFunc("/map-editor/", a.mapEditorProxy)
+	// 地图道路划片区管理（道路片区、道路范围与账号绑定）
+	mux.HandleFunc("GET /api/admin/districts", requireRole(core.RoleSuperAdmin, a.adminListDistricts))
+	mux.HandleFunc("POST /api/admin/districts", requireRole(core.RoleSuperAdmin, a.adminCreateDistrict))
+	mux.HandleFunc("GET /api/admin/districts/{id}", requireRole(core.RoleSuperAdmin, a.adminDistrictDetail))
+	mux.HandleFunc("PUT /api/admin/districts/{id}", requireRole(core.RoleSuperAdmin, a.adminUpdateDistrict))
+	mux.HandleFunc("DELETE /api/admin/districts/{id}", requireRole(core.RoleSuperAdmin, a.adminDeleteDistrict))
+	mux.HandleFunc("PUT /api/admin/districts/{id}/roads",
+		requireRole(core.RoleSuperAdmin, a.adminUpdateDistrictRoads))
+	mux.HandleFunc("PUT /api/admin/districts/{id}/accounts",
+		requireRole(core.RoleSuperAdmin, a.adminUpdateDistrictAccounts))
+	mux.HandleFunc("POST /api/admin/districts/{id}/accounts",
+		requireRole(core.RoleSuperAdmin, a.adminAddDistrictAccount))
+	mux.HandleFunc("DELETE /api/admin/districts/{id}/accounts/{accountId}",
+		requireRole(core.RoleSuperAdmin, a.adminRemoveDistrictAccount))
+
+	// 地图图例管理
+	mux.HandleFunc("GET /api/admin/legends", requireRole(core.RoleSuperAdmin, a.adminListLegends))
+	mux.HandleFunc("GET /api/admin/legends/options",
+		requireRole(core.RoleSuperAdmin, a.adminLegendOptions))
+	mux.HandleFunc("POST /api/admin/legends", requireRole(core.RoleSuperAdmin, a.adminCreateLegend))
+	mux.HandleFunc("PUT /api/admin/legends/{id}", requireRole(core.RoleSuperAdmin, a.adminUpdateLegend))
+	mux.HandleFunc("POST /api/admin/legends/{id}/status",
+		requireRole(core.RoleSuperAdmin, a.adminSetLegendStatus))
+	mux.HandleFunc("DELETE /api/admin/legends/{id}", requireRole(core.RoleSuperAdmin, a.adminDeleteLegend))
 
 	// 未匹配到的路径统一 404，避免暴露内部结构
 	mux.HandleFunc("/", notFound)
@@ -186,7 +256,11 @@ func principalFromHeader(r *http.Request, a *App) *core.Principal {
 		if err != nil || user == nil || !user.Enabled {
 			return err
 		}
-		principal = svc.PrincipalOf(user)
+		effectiveRole, err := data.ResolveBaseRole(r.Context(), ex, string(user.Role))
+		if err != nil {
+			return err
+		}
+		principal = svc.PrincipalOfWithRole(user, effectiveRole)
 		return nil
 	})
 	if err != nil {
@@ -265,8 +339,16 @@ func (a *App) updateProfile(w http.ResponseWriter, r *http.Request) {
 
 /* --------------------------------- 字典 --------------------------------- */
 
-// metaVO 组装字典常量：/api/meta 与总图批量接口共用同一份，避免两处漂移。
-func (a *App) metaVO() core.MetaVO {
+// metaVO 组装字典与启用中的图例配置：/api/meta 与总图批量接口共用同一份，避免两处漂移。
+func (a *App) metaVO(ctx context.Context) (core.MetaVO, error) {
+	legends, err := a.Admin.EnabledMapLegends(ctx)
+	if err != nil {
+		return core.MetaVO{}, err
+	}
+	vehicleTypes, err := a.Admin.VehicleTypes(ctx)
+	if err != nil {
+		return core.MetaVO{}, err
+	}
 	occupyTypes := make([]core.EnumOptionVO, 0, 2)
 	for _, item := range core.OccupyTypes() {
 		occupyTypes = append(occupyTypes, core.EnumOptionVO{Value: string(item), Label: item.Label()})
@@ -283,7 +365,7 @@ func (a *App) metaVO() core.MetaVO {
 	cfg := a.Cfg.Occupy
 	return core.MetaVO{
 		Purposes:               core.Purposes,
-		VehicleTypes:           core.VehicleTypes,
+		VehicleTypes:           vehicleTypes,
 		SafetyMeasures:         core.SafetyMeasures,
 		RejectPresets:          core.RejectPresets,
 		OccupyTypes:            occupyTypes,
@@ -295,11 +377,16 @@ func (a *App) metaVO() core.MetaVO {
 		MaxPhotos:              cfg.MaxPhotos,
 		ConflictOverlapMinutes: cfg.ConflictOverlapMinutes,
 		Deadline:               cfg.Deadline,
-	}
+		Legends:                legends,
+	}, nil
 }
 
 func (a *App) meta(w http.ResponseWriter, r *http.Request) {
-	writeOK(w, r, a.metaVO())
+	// 车辆类型等字典会随管理台图例配置实时变化，禁止浏览器/代理缓存旧字典
+	w.Header().Set("Cache-Control", "no-store")
+	handle(w, r, func() (any, error) {
+		return a.metaVO(r.Context())
+	})
 }
 
 /* --------------------------- 申请原因历史（按用户） --------------------------- */
@@ -332,6 +419,17 @@ func (a *App) syncReasonHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 /* ------------------------------- 占道申请 ------------------------------- */
+
+// applicationFieldHistory 当前登录用户历史填写的申请单位 / 联系人 / 联系电话（仅作输入提示）。
+func (a *App) applicationFieldHistory(w http.ResponseWriter, r *http.Request) {
+	principal := requirePrincipal(w, r)
+	if principal == nil {
+		return
+	}
+	handle(w, r, func() (any, error) {
+		return a.Apps.FieldHistory(r.Context(), principal)
+	})
+}
 
 func (a *App) listApplications(w http.ResponseWriter, r *http.Request) {
 	principal := requirePrincipal(w, r)
@@ -476,7 +574,9 @@ func (a *App) applicationDetail(w http.ResponseWriter, r *http.Request) {
 	handle(w, r, func() (any, error) {
 		// scope=MINE：劳务端强制只看自己的单据，管理员同样受限
 		onlyMine := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("scope")), "MINE")
-		return a.Apps.Detail(r.Context(), id, principal, onlyMine)
+		// from=map：从占道总图气泡进入详情，不按片区拦截（任何片区经理均可查看单据详情）
+		fromMap := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("from")), "map")
+		return a.Apps.Detail(r.Context(), id, principal, onlyMine, fromMap)
 	})
 }
 
@@ -801,6 +901,12 @@ func (a *App) mapSite(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (a *App) mapDistricts(w http.ResponseWriter, r *http.Request) {
+	handle(w, r, func() (any, error) {
+		return a.Maps.Districts(r.Context())
+	})
+}
+
 type overviewQuery struct {
 	date         *core.Date
 	startTime    string
@@ -819,7 +925,8 @@ func (a *App) parseOverviewQuery(w http.ResponseWriter, r *http.Request) (overvi
 	if !ok {
 		return overviewQuery{}, false
 	}
-	showConflict := principal.IsManager()
+	// 总图冲突着色对所有已登录角色默认开启（含劳务分包查看只读总图）；显式传 param 时以 param 为准
+	showConflict := true
 	if raw := strings.TrimSpace(r.URL.Query().Get("showConflict")); raw != "" {
 		parsed, err := strconv.ParseBool(raw)
 		if err != nil {
@@ -837,12 +944,16 @@ func (a *App) parseOverviewQuery(w http.ResponseWriter, r *http.Request) (overvi
 }
 
 func (a *App) mapOverview(w http.ResponseWriter, r *http.Request) {
+	principal := requirePrincipal(w, r)
+	if principal == nil {
+		return
+	}
 	q, ok := a.parseOverviewQuery(w, r)
 	if !ok {
 		return
 	}
 	handle(w, r, func() (any, error) {
-		return a.Maps.Overview(r.Context(), q.date, q.startTime, q.endTime, q.showConflict)
+		return a.Maps.Overview(r.Context(), principal, q.date, q.startTime, q.endTime, q.showConflict)
 	})
 }
 
@@ -851,6 +962,10 @@ func (a *App) mapOverview(w http.ResponseWriter, r *http.Request) {
 // 的 data 完全同构。overview 与 site 并发查询；参数 / 业务错误优先返回总图的错误，
 // 与旧流程里总图请求失败时的提示一致。
 func (a *App) mapOverviewBundle(w http.ResponseWriter, r *http.Request) {
+	principal := requirePrincipal(w, r)
+	if principal == nil {
+		return
+	}
 	q, ok := a.parseOverviewQuery(w, r)
 	if !ok {
 		return
@@ -866,7 +981,7 @@ func (a *App) mapOverviewBundle(w http.ResponseWriter, r *http.Request) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			overview, overviewErr = a.Maps.Overview(r.Context(), q.date, q.startTime, q.endTime, q.showConflict)
+			overview, overviewErr = a.Maps.Overview(r.Context(), principal, q.date, q.startTime, q.endTime, q.showConflict)
 		}()
 		go func() {
 			defer wg.Done()
@@ -879,7 +994,11 @@ func (a *App) mapOverviewBundle(w http.ResponseWriter, r *http.Request) {
 		if siteErr != nil {
 			return nil, siteErr
 		}
-		return &core.OverviewBundleVO{Overview: overview, Site: site, Meta: a.metaVO()}, nil
+		meta, err := a.metaVO(r.Context())
+		if err != nil {
+			return nil, err
+		}
+		return &core.OverviewBundleVO{Overview: overview, Site: site, Meta: meta}, nil
 	})
 }
 
@@ -897,6 +1016,13 @@ func (a *App) mapLive(w http.ResponseWriter, r *http.Request) {
 func (a *App) mapSnapshot(w http.ResponseWriter, r *http.Request) {
 	handle(w, r, func() (any, error) {
 		return a.Snapshots.Status(r.Context())
+	})
+}
+
+// mapVersion 当前地图快照版本（移动端每几秒探测一次，后台同步后自动刷新地图展示）。
+func (a *App) mapVersion(w http.ResponseWriter, r *http.Request) {
+	handle(w, r, func() (any, error) {
+		return a.Snapshots.Version(r.Context())
 	})
 }
 

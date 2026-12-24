@@ -43,6 +43,16 @@ func canAccessApplication(user *core.Principal, ownerID int64) bool {
 	return user.IsApprover() || ownerID == user.ID
 }
 
+// canAccessApplicationFromMap 从占道总图气泡进入详情时的归属放宽：
+// 劳务分包（含通用分包）可查看总图上全部待审批 / 预审批 / 已审批单据的详情，
+// 但仅限只读（actions 仍按归属计算，非本人没有任何操作）；草稿与已驳回仍只能本人查看。
+func canAccessApplicationFromMap(user *core.Principal, app *core.Application, fromMap bool) bool {
+	if !fromMap || user == nil || app == nil || user.Role != core.RoleLabor {
+		return false
+	}
+	return app.Status.IsOpen()
+}
+
 // resolveListOwner 决定列表的归属过滤条件：
 //   - 返回 nil：不按账号过滤；
 //   - 返回非 nil：只返回 owner_id = 该值的单据。
@@ -71,9 +81,10 @@ func resolveListOwner(user *core.Principal, scope string) (*int64, error) {
 	return &owner, nil
 }
 
-// applyAreaManagerRoadScope 给片区经理的列表查询附加管辖道路范围：
-// 只保留「第一条占道道路」（按 sort_no, id 的首段）落在其管辖道路上的申请，
-// 跨片区单据归第一条道路所属片区；未配置道路时返回空集。
+// applyAreaManagerRoadScope 给片区经理的列表查询附加管辖范围：
+// 单据带占道区域（district_id）时只保留区域在绑定片区内的申请（片区经理只能看 / 审批
+// 自己管理的区域）；历史单据 district_id 为空时回退到「第一条占道道路」落在其管辖
+// 道路内的口径。未绑定片区且无管辖道路时返回空集，不会退化成全量。
 // 场保部（MANAGER）与劳务不受影响，仍按原归属规则查询。
 func applyAreaManagerRoadScope(ctx context.Context, ex data.Ex, user *core.Principal, filter *data.AppFilter) error {
 	if user == nil || !user.IsAreaManager() {
@@ -83,8 +94,100 @@ func applyAreaManagerRoadScope(ctx context.Context, ex data.Ex, user *core.Princ
 	if err != nil {
 		return err
 	}
+	districtIDs, err := data.AreaManagerDistrictIDs(ctx, ex, user.ID)
+	if err != nil {
+		return err
+	}
 	filter.HasRoadScope = true
 	filter.RoadScopeIDs = ids
+	filter.DistrictScopeIDs = districtIDs
+	return nil
+}
+
+// roadScopeAllows 判断历史单据（无占道区域）是否落在片区经理绑定片区的道路范围内：
+// 与列表过滤的首段道路子查询同一口径，只看按 sort_no, id 排序的第一条占道道路；
+// 未绑定片区 / 片区未配置道路 / 无路段时一律不命中。
+func roadScopeAllows(scopeIDs []string, app *core.Application) bool {
+	if len(scopeIDs) == 0 || app == nil || len(app.Segments) == 0 {
+		return false
+	}
+	return firstFeatureInScope(scopeIDs, app.Segments[0].FeatureID)
+}
+
+// areaManagerAllows 判断单据是否属于片区经理管理的区域：
+// 单据带占道区域时以区域归属为准（只能管理绑定片区内的单据，不能跨区域审批）；
+// 历史单据没有占道区域时回退按首段道路归属判断。
+func areaManagerAllows(districtIDs []int64, roadIDs []string, app *core.Application) bool {
+	if app == nil {
+		return false
+	}
+	if app.DistrictID != nil {
+		for _, id := range districtIDs {
+			if id == *app.DistrictID {
+				return true
+			}
+		}
+		return false
+	}
+	return roadScopeAllows(roadIDs, app)
+}
+
+// firstFeatureInScope 判断道路标识是否在片区经理的绑定片区道路集合内。
+func firstFeatureInScope(scopeIDs []string, featureID string) bool {
+	if featureID == "" {
+		return false
+	}
+	for _, id := range scopeIDs {
+		if id == featureID {
+			return true
+		}
+	}
+	return false
+}
+
+// segmentsInRoadScope 按详情 VO 的路段顺序判断首段道路是否落在绑定片区内
+// （与 roadScopeAllows 同一口径，用于额外隐藏非绑定片区单据的审核按钮）。
+func segmentsInRoadScope(scopeIDs []string, segments []core.SegmentVO) bool {
+	if len(scopeIDs) == 0 || len(segments) == 0 {
+		return false
+	}
+	return firstFeatureInScope(scopeIDs, segments[0].FeatureID)
+}
+
+// detailInAreaScope 详情 VO 口径的片区经理范围判断：带占道区域时以区域归属为准
+// （只有绑定该区域的经理可审核），历史无区域单据回退首段道路口径。
+func detailInAreaScope(districtIDs []int64, roadIDs []string, districtID *int64, segments []core.SegmentVO) bool {
+	if districtID != nil {
+		for _, id := range districtIDs {
+			if id == *districtID {
+				return true
+			}
+		}
+		return false
+	}
+	return segmentsInRoadScope(roadIDs, segments)
+}
+
+// ensureAreaManagerRoadScope 片区经理访问详情 / 冲突 / 审核操作前校验单据归属：
+// 单据带占道区域时必须在绑定片区内，否则 403（不能查看或审批其他区域的单子）；
+// 历史单据（无占道区域）仍按首段道路是否落在绑定片区道路判断。
+// 场保部（MANAGER）与劳务（LABOR）不受影响；占道总图 / 实时地图不调用此校验；
+// 从总图气泡进入详情的单查（Detail 的 skipRoadScope）也不调用，但会隐藏审核按钮。
+func ensureAreaManagerRoadScope(ctx context.Context, ex data.Ex, user *core.Principal, app *core.Application) error {
+	if user == nil || !user.IsAreaManager() {
+		return nil
+	}
+	ids, err := data.AreaManagerRoadIDs(ctx, ex, user.ID)
+	if err != nil {
+		return err
+	}
+	districtIDs, err := data.AreaManagerDistrictIDs(ctx, ex, user.ID)
+	if err != nil {
+		return err
+	}
+	if !areaManagerAllows(districtIDs, ids, app) {
+		return core.Forbidden("该申请不在您管理的片区内，无权访问或处理")
+	}
 	return nil
 }
 
@@ -173,18 +276,37 @@ func (s *ApplicationService) List(ctx context.Context, user *core.Principal, sta
 }
 
 // Detail 申请详情。
-// Detail 申请详情。
 //
 // 归属校验与列表口径一致：只对劳务分包人员收口（只能打开自己的单据），
 // 项目管理人员暂不收口——列表能看到全部，详情也必须能打开，
 // 否则会出现「列表有、点进去 403」的割裂。
 // mineOnly 参数保留给劳务端页面显式传参，管理员传了也不生效。
-func (s *ApplicationService) Detail(ctx context.Context, id int64, user *core.Principal, mineOnly bool) (core.ApplicationDetailVO, error) {
+//
+// skipRoadScope=true（从占道总图气泡进入详情）时跳过片区经理的绑定片区可见性拦截，
+// 任何片区经理都能查看单据详情；但非绑定片区单据仍不可审核（隐藏通过按钮，
+// 且审核接口本身仍有 ensureAreaManagerRoadScope 拦截）。
+func (s *ApplicationService) Detail(ctx context.Context, id int64, user *core.Principal, mineOnly, skipRoadScope bool) (core.ApplicationDetailVO, error) {
 	var vo core.ApplicationDetailVO
 	err := s.store.Read(ctx, func(ex data.Ex) error {
 		var err error
-		vo, err = s.detailInTx(ctx, ex, id, user, nil)
-		return err
+		vo, err = s.detailInTx(ctx, ex, id, user, nil, !skipRoadScope, skipRoadScope)
+		if err != nil {
+			return err
+		}
+		if skipRoadScope && user != nil && user.IsAreaManager() && vo.Actions.CanApprove {
+			ids, err := data.AreaManagerRoadIDs(ctx, ex, user.ID)
+			if err != nil {
+				return err
+			}
+			districtIDs, err := data.AreaManagerDistrictIDs(ctx, ex, user.ID)
+			if err != nil {
+				return err
+			}
+			if !detailInAreaScope(districtIDs, ids, vo.DistrictID, vo.Segments) {
+				vo.Actions.CanApprove = false
+			}
+		}
+		return nil
 	})
 	return vo, err
 }
@@ -194,13 +316,21 @@ type detailCache map[core.Date][]*core.Application
 
 // detailInTx 在给定只读事务内装配单张详情，口径与 Detail 完全一致。
 // cache 只有批量接口会传入；单查传 nil 时走原有 hitsOf，行为不变。
-func (s *ApplicationService) detailInTx(ctx context.Context, ex data.Ex, id int64, user *core.Principal, cache detailCache) (core.ApplicationDetailVO, error) {
+// enforceRoadScope=true 时对片区经理执行绑定片区道路校验（详情 / 批量详情）；
+// 按日批量详情（DayDetails）供总图等非过滤页面使用，传 false 保持不按片区过滤。
+func (s *ApplicationService) detailInTx(ctx context.Context, ex data.Ex, id int64, user *core.Principal,
+	cache detailCache, enforceRoadScope, fromMap bool) (core.ApplicationDetailVO, error) {
 	app, _, err := s.loadApp(ctx, ex, id)
 	if err != nil {
 		return core.ApplicationDetailVO{}, err
 	}
-	if !canAccessApplication(user, app.OwnerID) {
+	if !canAccessApplication(user, app.OwnerID) && !canAccessApplicationFromMap(user, app, fromMap) {
 		return core.ApplicationDetailVO{}, core.Forbidden("无权查看他人的申请")
+	}
+	if enforceRoadScope {
+		if err := ensureAreaManagerRoadScope(ctx, ex, user, app); err != nil {
+			return core.ApplicationDetailVO{}, err
+		}
 	}
 	complaints, err := s.loadComplaints(ctx, ex, app.ID)
 	if err != nil {
@@ -217,7 +347,11 @@ func (s *ApplicationService) detailInTx(ctx context.Context, ex data.Ex, id int6
 			return core.ApplicationDetailVO{}, err
 		}
 	}
-	return s.mapper.ToDetail(ctx, app, complaints, hits, user)
+	stages, err := loadProcessNodeStatusSet(ctx, ex)
+	if err != nil {
+		return core.ApplicationDetailVO{}, err
+	}
+	return s.mapper.ToDetail(ctx, app, complaints, hits, user, stages)
 }
 
 // hitsOfCached 与 hitsOf 同口径：跨日单据合并覆盖到的每天的候选池；
@@ -254,7 +388,7 @@ func (s *ApplicationService) BatchDetail(ctx context.Context, ids []int64, user 
 	cache := detailCache{}
 	err := s.store.Read(ctx, func(ex data.Ex) error {
 		for _, id := range ids {
-			vo, err := s.detailInTx(ctx, ex, id, user, cache)
+			vo, err := s.detailInTx(ctx, ex, id, user, cache, true, false)
 			if err != nil {
 				if apiErr, ok := err.(*core.ApiError); ok {
 					out.Failed = append(out.Failed, core.ApplicationBatchFailureVO{
@@ -310,7 +444,8 @@ func (s *ApplicationService) DayDetails(ctx context.Context, dates []core.Date, 
 				return err
 			}
 			for _, app := range apps {
-				vo, err := s.detailInTx(ctx, ex, app.ID, user, cache)
+				// 按日批量详情供占道总图等页面使用，不按片区过滤（仅保留劳务归属校验）
+				vo, err := s.detailInTx(ctx, ex, app.ID, user, cache, false, false)
 				if err != nil {
 					if apiErr, ok := err.(*core.ApiError); ok {
 						out.Failed = append(out.Failed, core.ApplicationBatchFailureVO{
@@ -344,6 +479,9 @@ func (s *ApplicationService) Conflicts(ctx context.Context, id int64, user *core
 		if !canAccessApplication(user, app.OwnerID) {
 			return core.Forbidden("无权查看他人的申请")
 		}
+		if err := ensureAreaManagerRoadScope(ctx, ex, user, app); err != nil {
+			return err
+		}
 		if !app.Status.IsOpen() {
 			return nil
 		}
@@ -363,11 +501,19 @@ func (s *ApplicationService) WorkbenchSummary(ctx context.Context, user *core.Pr
 			return err
 		}
 
-		// 待审批数按「当前账号要处理的那一级」统计：
-		// 片区经理看 PENDING，场保部看 SITE_PENDING。
+		// 待审批数按「当前账号要处理的那一级」统计：状态取自对应流程节点的审批前状态配置，
+		// 片区经理默认 PENDING，场保部默认 SITE_PENDING。
 		pendingStatus := core.StatusPending
-		if user.IsManager() {
-			pendingStatus = core.StatusSitePending
+		if user.IsAreaManager() || user.IsManager() {
+			stages, err := loadProcessNodeStatusSet(ctx, ex)
+			if err != nil {
+				return err
+			}
+			if user.IsAreaManager() {
+				pendingStatus = stages.AreaApproval.Before
+			} else {
+				pendingStatus = stages.SiteApproval.Before
+			}
 		}
 		now := time.Now()
 		pending, err := data.CountApplications(ctx, ex, data.AppFilter{
@@ -464,7 +610,12 @@ func (s *ApplicationService) Create(ctx context.Context, req *ApplicationSaveReq
 			History:  make([]core.ApplicationHistory, 0),
 		}
 		if req.Submit {
-			app.Status = core.StatusPending
+			// 提交后状态取自提交节点（SUBMIT）的状态配置，默认 待审批（PENDING）
+			stages, err := loadProcessNodeStatusSet(ctx, ex)
+			if err != nil {
+				return err
+			}
+			app.Status = stages.Submit.Approve
 		}
 		app.CreatedAt = core.Timestamp{Time: now}
 		app.UpdatedAt = core.Timestamp{Time: now}
@@ -495,7 +646,11 @@ func (s *ApplicationService) Create(ctx context.Context, req *ApplicationSaveReq
 		if err != nil {
 			return err
 		}
-		vo, err = s.mapper.ToDetail(ctx, app, nil, hits, user)
+		stages, err := loadProcessNodeStatusSet(ctx, ex)
+		if err != nil {
+			return err
+		}
+		vo, err = s.mapper.ToDetail(ctx, app, nil, hits, user, stages)
 		return err
 	})
 	return vo, err
@@ -536,7 +691,15 @@ func (s *ApplicationService) Update(ctx context.Context, id int64, req *Applicat
 			return err
 		}
 		if req.Submit {
-			app.Status = core.StatusPending
+			// 提交后状态取自提交节点（SUBMIT）的状态配置；提交前状态与当前草稿状态不一致时拒绝
+			stages, err := loadProcessNodeStatusSet(ctx, ex)
+			if err != nil {
+				return err
+			}
+			if app.Status != stages.Submit.Before {
+				return core.State("当前状态不能提交")
+			}
+			app.Status = stages.Submit.Approve
 			app.SubmittedAt = core.Stamp(now)
 			clearApproval(app)
 			app.History = append(app.History, historyEntry("提交申请", user, changes, now))
@@ -558,7 +721,11 @@ func (s *ApplicationService) Update(ctx context.Context, id int64, req *Applicat
 		if err != nil {
 			return err
 		}
-		vo, err = s.mapper.ToDetail(ctx, app, complaints, hits, user)
+		stages, err := loadProcessNodeStatusSet(ctx, ex)
+		if err != nil {
+			return err
+		}
+		vo, err = s.mapper.ToDetail(ctx, app, complaints, hits, user, stages)
 		return err
 	})
 	return vo, err
@@ -569,6 +736,12 @@ func (s *ApplicationService) Update(ctx context.Context, id int64, req *Applicat
 // 已驳回单据不再支持「原地重提」（同 Update 的口径）：再申请走「一键新建」生成新单，
 // 驳回单作为留痕保留。这里显式拒绝 REJECTED，避免绕过前端把旧单状态改回待审批。
 func (s *ApplicationService) Submit(ctx context.Context, id int64, user *core.Principal) (core.ApplicationDetailVO, error) {
+	// 提交动作的状态取自提交节点（SUBMIT）配置：审批前状态默认 草稿，审批通过（提交）后默认 待审批
+	stages, err := s.nodeStatusSet(ctx)
+	if err != nil {
+		return core.ApplicationDetailVO{}, err
+	}
+	submitCfg := stages.Submit
 	vo, err := s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
 		if app.OwnerID != user.ID {
 			return core.Forbidden("只能操作本人的申请")
@@ -576,13 +749,13 @@ func (s *ApplicationService) Submit(ctx context.Context, id int64, user *core.Pr
 		if app.Status == core.StatusRejected {
 			return core.State("已驳回的申请不能重提，请用「一键新建」生成新单据")
 		}
-		if app.Status != core.StatusDraft {
+		if app.Status != submitCfg.Before {
 			return core.State("当前状态不能提交")
 		}
 		if err := s.validateEntityForSubmit(ctx, app); err != nil {
 			return err
 		}
-		app.Status = core.StatusPending
+		app.Status = submitCfg.Approve
 		app.SubmittedAt = core.Stamp(now)
 		app.UpdatedAt = core.Timestamp{Time: now}
 		clearApproval(app)
@@ -611,6 +784,10 @@ func rememberReason(ctx context.Context, ex data.Ex, userID int64, reason string
 // Withdraw 撤回申请（待审批 -> 草稿）。
 func (s *ApplicationService) Withdraw(ctx context.Context, id int64, user *core.Principal) (core.ApplicationDetailVO, error) {
 	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
+		// 通用分包人员不能撤回任何申请（前端同时隐藏入口，后端兜底拦截）
+		if user.IsGeneralSubcontractor() {
+			return core.Forbidden("通用分包人员不能撤回申请")
+		}
 		if app.OwnerID != user.ID {
 			return core.Forbidden("只能操作本人的申请")
 		}
@@ -627,11 +804,16 @@ func (s *ApplicationService) Withdraw(ctx context.Context, id int64, user *core.
 
 /* ---------------------------------- 审批 ---------------------------------- */
 
-// Approve 审批通过：片区经理通过后转场保部，场保部通过后单据生效。
+// Approve 审批通过：片区经理通过后转下一节点，场保部通过后单据生效。
+// 审批前状态校验与审批后的目标状态均取自对应流程节点的状态配置。
 func (s *ApplicationService) Approve(ctx context.Context, id int64, opinion string,
 	user *core.Principal) (core.ApplicationDetailVO, error) {
+	stages, err := s.nodeStatusSet(ctx)
+	if err != nil {
+		return core.ApplicationDetailVO{}, err
+	}
 	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
-		target, err := approveStage(app, user)
+		target, err := approveStage(app, user, stages)
 		if err != nil {
 			return err
 		}
@@ -653,17 +835,26 @@ func (s *ApplicationService) Approve(ctx context.Context, id int64, opinion stri
 }
 
 // Reject 驳回（必须填写意见）：哪一级驳回就记在哪一级，流程直接结束。
+// 驳回后的目标状态取自对应流程节点的「驳回后状态」配置（默认 已驳回）。
 func (s *ApplicationService) Reject(ctx context.Context, id int64, opinion string,
 	user *core.Principal) (core.ApplicationDetailVO, error) {
+	stages, err := s.nodeStatusSet(ctx)
+	if err != nil {
+		return core.ApplicationDetailVO{}, err
+	}
 	return s.simpleTransition(ctx, id, user, func(app *core.Application, now time.Time) error {
-		if _, err := approveStage(app, user); err != nil {
+		if _, err := approveStage(app, user, stages); err != nil {
 			return err
 		}
 		if isBlank(opinion) {
 			return core.Invalid("驳回必须填写意见")
 		}
 		text := strings.TrimSpace(opinion)
-		app.Status = core.StatusRejected
+		if cfg, ok := stageConfigForUser(user, stages); ok {
+			app.Status = cfg.Reject
+		} else {
+			app.Status = core.StatusRejected
+		}
 		app.UpdatedAt = core.Timestamp{Time: now}
 		if user.IsAreaManager() {
 			fillAreaApproval(app, user, now, core.ActionReject, text)
@@ -688,6 +879,12 @@ func (s *ApplicationService) ApproveBatch(ctx context.Context, date core.Date, s
 	if !user.IsManager() {
 		return core.ApproveBatchVO{}, core.Forbidden("只有场保部可以一键审批")
 	}
+	// 一键终审的候选状态与目标状态取自场保部审批节点的状态配置（默认 预审批 → 已审批）
+	stages, err := s.nodeStatusSet(ctx)
+	if err != nil {
+		return core.ApproveBatchVO{}, err
+	}
+	siteCfg := stages.SiteApproval
 	start, end := "00:00", "24:00"
 	if !isBlank(startTime) {
 		start = strings.TrimSpace(startTime)
@@ -708,9 +905,10 @@ func (s *ApplicationService) ApproveBatch(ctx context.Context, date core.Date, s
 
 	var pending []*core.Application
 	if err := s.store.Read(ctx, func(ex data.Ex) error {
-		// 只取预审批：一键审批跳过片区经理环节，待审批（PENDING）不得被顺手批掉
+		// 只取场保部节点配置的审批前状态（默认预审批）：一键审批跳过片区经理环节，
+		// 仍在待审批（PENDING）的单不得被顺手批掉
 		loaded, err := data.FindApplicationsByDateSpanAndStatuses(ctx, ex, effective, endDate,
-			[]core.AppStatus{core.StatusSitePending})
+			[]core.AppStatus{siteCfg.Before})
 		if err != nil {
 			return err
 		}
@@ -732,11 +930,11 @@ func (s *ApplicationService) ApproveBatch(ctx context.Context, date core.Date, s
 	result := core.ApproveBatchVO{Failed: make([]core.ApproveBatchFailureVO, 0)}
 	for _, item := range pending {
 		_, err := s.simpleTransition(ctx, item.ID, user, func(app *core.Application, now time.Time) error {
-			// 读取到写入之间状态可能被别人改掉：只认预审批，其余一律不动
-			if app.Status != core.StatusSitePending {
-				return core.State("只有预审批的申请可以一键终审")
+			// 读取到写入之间状态可能被别人改掉：只认场保部节点配置的审批前状态，其余一律不动
+			if app.Status != siteCfg.Before {
+				return core.State("只有" + siteCfg.Before.Label() + "的申请可以一键终审")
 			}
-			app.Status = core.StatusApproved
+			app.Status = siteCfg.Approve
 			app.UpdatedAt = core.Timestamp{Time: now}
 			fillApproval(app, user, now, core.ActionApprove, text, nil)
 			app.History = append(app.History, historyEntry("场保部通过（一键审批）", user, nil, now))
@@ -855,7 +1053,11 @@ func (s *ApplicationService) CreateByManager(ctx context.Context, req *Applicati
 		if err != nil {
 			return err
 		}
-		vo, err = s.mapper.ToDetail(ctx, app, nil, hits, user)
+		stages, err := loadProcessNodeStatusSet(ctx, ex)
+		if err != nil {
+			return err
+		}
+		vo, err = s.mapper.ToDetail(ctx, app, nil, hits, user, stages)
 		return err
 	})
 	return vo, err
@@ -967,6 +1169,10 @@ func (s *ApplicationService) simpleTransition(ctx context.Context, id int64, use
 		if err != nil {
 			return err
 		}
+		// 片区经理的审核操作（通过 / 驳回）仅允许处理其绑定片区道路上的申请
+		if err := ensureAreaManagerRoadScope(ctx, ex, user, app); err != nil {
+			return err
+		}
 		if err := mutate(app, time.Now()); err != nil {
 			return err
 		}
@@ -987,7 +1193,11 @@ func (s *ApplicationService) simpleTransition(ctx context.Context, id int64, use
 		if err != nil {
 			return err
 		}
-		vo, err = s.mapper.ToDetail(ctx, app, complaints, hits, user)
+		stages, err := loadProcessNodeStatusSet(ctx, ex)
+		if err != nil {
+			return err
+		}
+		vo, err = s.mapper.ToDetail(ctx, app, complaints, hits, user, stages)
 		return err
 	})
 	return vo, err
@@ -1219,6 +1429,11 @@ func (s *ApplicationService) validateBody(ctx context.Context, req *ApplicationS
 	if !core.IsValidPurpose(req.Purpose) {
 		return core.Invalid("用途不在可选范围内")
 	}
+	if customUnitShort := strings.TrimSpace(req.UnitShort); customUnitShort != "" {
+		if _, ok := core.UnitShortText(customUnitShort); !ok {
+			return core.Invalid("申请单位最多 4 个字")
+		}
+	}
 	if _, err := parseOccupyType(req.DefaultOccupy); err != nil {
 		return err
 	}
@@ -1272,13 +1487,74 @@ func (s *ApplicationService) validateBody(ctx context.Context, req *ApplicationS
 		}
 		segmentRoads[req.Segments[index].FeatureID] = road
 	}
+	// 占道区域校验：选了区域时，单据里的每条道路都必须落在该区域范围内
+	// （交界道路同时挂在相邻两个区域下，因此在任一所属区域下都合法）。
+	// 总图改单（enforceVehicleBinding=false）允许保留历史/原单据范围，不在此校验。
+	if enforceVehicleBinding && req.DistrictID != nil && *req.DistrictID > 0 {
+		var district *core.RoadDistrictVO
+		if err := s.store.Read(ctx, func(ex data.Ex) error {
+			found, err := data.FindDistrictByID(ctx, ex, *req.DistrictID)
+			if err != nil {
+				return err
+			}
+			district = found
+			return nil
+		}); err != nil {
+			return err
+		}
+		if district == nil {
+			return core.Invalid("占道区域不存在，请重新选择占道区域")
+		}
+		allowed := make(map[string]bool, len(district.RoadIDs))
+		for _, roadID := range district.RoadIDs {
+			allowed[roadID] = true
+		}
+		for _, segment := range req.Segments {
+			featureID := strings.TrimSpace(segment.FeatureID)
+			if allowed[featureID] {
+				continue
+			}
+			roadName := featureID
+			if road, ok := segmentRoads[featureID]; ok && road != nil && strings.TrimSpace(road.Name) != "" {
+				roadName = road.Name
+			}
+			return core.Invalid("道路「" + roadName + "」不在占道区域「" + district.Name + "」内")
+		}
+	}
+	var customVehicleTypes map[string]bool
 	for index := range req.Vehicles {
 		vehicle := &req.Vehicles[index]
 		if isBlank(vehicle.Type) {
 			continue
 		}
-		if !core.IsValidVehicleType(strings.TrimSpace(vehicle.Type)) {
-			return core.Invalid("车辆类型不在可选范围内：" + vehicle.Type)
+		vehicleType := strings.TrimSpace(vehicle.Type)
+		if !core.IsValidVehicleType(vehicleType) {
+			if customVehicleTypes == nil {
+				names, err := vehicleTypeCatalog(ctx, s.store)
+				if err != nil {
+					return err
+				}
+				customVehicleTypes = make(map[string]bool, len(names))
+				for _, name := range names {
+					customVehicleTypes[name] = true
+				}
+			}
+			if !customVehicleTypes[vehicleType] {
+				var used bool
+				if err := s.store.Read(ctx, func(ex data.Ex) error {
+					ok, err := data.VehicleTypeUsed(ctx, ex, vehicleType)
+					if err != nil {
+						return err
+					}
+					used = ok
+					return nil
+				}); err != nil {
+					return err
+				}
+				if !used {
+					return core.Invalid("车辆类型不在可选范围内：" + vehicle.Type)
+				}
+			}
 		}
 		featureID := strings.TrimSpace(vehicle.FeatureID)
 		var road *core.Road
@@ -1464,17 +1740,40 @@ func (s *ApplicationService) applyFields(ctx context.Context, app *core.Applicat
 		return core.Invalid("申请日期格式不正确，应为 yyyy-MM-dd")
 	}
 	unit := strings.TrimSpace(req.ApplicantUnit)
-	unitShort, err := s.resolveUnitAlias(ctx, app, unit)
-	if err != nil {
-		return err
+	var unitShort string
+	if custom := strings.TrimSpace(req.UnitShort); custom != "" {
+		// 移动端申请页允许用户自定义申请单位（最多 4 个字），直接落库为该单四字展示名
+		normalized, ok := core.UnitShortText(custom)
+		if !ok {
+			return core.Invalid("申请单位最多 4 个字")
+		}
+		unitShort = normalized
+	} else if app.ID > 0 && strings.TrimSpace(app.ApplicantUnit) == unit &&
+		strings.TrimSpace(app.UnitShort) != "" {
+		// 未显式传四字名且单位全称未变：保留单据已有展示名（含用户自定义），
+		// 避免管理员编辑或总图改单等不涉及该字段的保存把它覆盖回账号别名。
+		unitShort = strings.TrimSpace(app.UnitShort)
+	} else {
+		resolved, err := s.resolveUnitAlias(ctx, app, unit)
+		if err != nil {
+			return err
+		}
+		unitShort = resolved
 	}
 	app.ApplicantUnit = unit
-	// unit_short 单独存四字别名，不覆盖 applicant_unit 全称
+	// unit_short 单独存四字展示名，不覆盖 applicant_unit 全称
 	app.UnitShort = unitShort
 	app.Contact = strings.TrimSpace(req.Contact)
 	app.Phone = strings.TrimSpace(req.Phone)
 	app.Reason = strings.TrimSpace(req.Reason)
 	app.Purpose = req.Purpose
+	// 占道区域：随单保存，用于详情展示与片区经理审批归属；未传时保持为空（历史兼容）
+	if req.DistrictID != nil && *req.DistrictID > 0 {
+		districtID := *req.DistrictID
+		app.DistrictID = &districtID
+	} else {
+		app.DistrictID = nil
+	}
 	app.ApplyDate = applyDate
 	app.ApplyEndDate = nil
 	if endDate := strings.TrimSpace(req.ApplyEndDate); endDate != "" {
@@ -1600,6 +1899,12 @@ func (s *ApplicationService) diff(ctx context.Context, app *core.Application,
 		return nil, err
 	}
 	add("申请单位", app.ApplicantUnit, strings.TrimSpace(req.ApplicantUnit))
+	if customShort := strings.TrimSpace(req.UnitShort); customShort != "" {
+		// 全称可能没变但用户在申请页改了单位四字展示名，单独记录以便修改记录能看出来
+		if normalized, ok := core.UnitShortText(customShort); ok {
+			add("单位简称", app.UnitShort, normalized)
+		}
+	}
 	add("占道类型", core.OccupyText(app.DefaultOccupy), core.OccupyText(requestOccupy))
 	add("联系人", app.Contact, strings.TrimSpace(req.Contact))
 	add("联系电话", app.Phone, strings.TrimSpace(req.Phone))
@@ -1751,24 +2056,27 @@ func (s *ApplicationService) resolveDate(date *core.Date, dateScope string) (*co
 	return nil, core.Invalid("dateScope 只能是 TODAY / TOMORROW / YESTERDAY / ALL")
 }
 
-// approveStage 校验当前账号能否在这一级审批，并返回审批后的目标状态。
-// 片区经理：PENDING -> SITE_PENDING；场保部：SITE_PENDING -> APPROVED。
-// 场保部不得越过片区经理直接通过（存量 PENDING 单据同样先等片区经理）。
-func approveStage(app *core.Application, user *core.Principal) (core.AppStatus, error) {
+// approveStage 校验当前账号能否在这一级审批，并返回按节点配置确定的审批后目标状态。
+// 片区经理：审批前状态 → 审批通过后状态（默认 PENDING → SITE_PENDING）；
+// 场保部：审批前状态 → 审批通过后状态（默认 SITE_PENDING → APPROVED）。
+// 场保部不得越过片区经理直接通过（存量待片区经理处理的单据同样先等片区经理）。
+func approveStage(app *core.Application, user *core.Principal, stages processNodeStatusSet) (core.AppStatus, error) {
 	if user.IsAreaManager() {
-		if app.Status != core.StatusPending {
+		cfg := stages.AreaApproval
+		if app.Status != cfg.Before {
 			return "", core.State("当前不是片区经理审批环节")
 		}
-		return core.StatusSitePending, nil
+		return cfg.Approve, nil
 	}
 	if user.IsManager() {
-		if app.Status == core.StatusPending {
+		cfg := stages.SiteApproval
+		if app.Status == stages.AreaApproval.Before && app.Status != cfg.Before {
 			return "", core.Forbidden("需先由片区经理审批")
 		}
-		if app.Status != core.StatusSitePending {
+		if app.Status != cfg.Before {
 			return "", core.State("只有待审批的申请可以审批")
 		}
-		return core.StatusApproved, nil
+		return cfg.Approve, nil
 	}
 	return "", core.Forbidden("无权审批")
 }
@@ -1780,9 +2088,18 @@ func approveStage(app *core.Application, user *core.Principal) (core.AppStatus, 
 // 这样这条入口既改不动审批依据，也改不动单据状态。
 func lockMapScopedFields(app *core.Application, req *ApplicationSaveRequest) {
 	req.ApplicantUnit = app.ApplicantUnit
+	// 总图改单不允许修改申请单位及其四字展示名，清空传入值以沿用库中已有别名
+	req.UnitShort = ""
 	req.Contact = app.Contact
 	req.Phone = app.Phone
 	req.Purpose = app.Purpose
+	// 总图改单只调整占道位置与原因，不改变单据所属占道区域（避免审批归属被改写）
+	if app.DistrictID != nil {
+		districtID := *app.DistrictID
+		req.DistrictID = &districtID
+	} else {
+		req.DistrictID = nil
+	}
 	req.ApplyDate = app.ApplyDate.String()
 	req.ApplyEndDate = ""
 	if app.ApplyEndDate != nil && !app.ApplyEndDate.IsZero() {

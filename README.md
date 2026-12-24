@@ -184,6 +184,10 @@ curl -s -X POST http://localhost:8080/api/auth/login \
 | 目标项目 / 版本 | `INTEGRATION_MAP_PROJECT_ID` / `INTEGRATION_MAP_VERSION_ID` | `P000000086` / `166` | 武汉楚能二期 / v6 |
 | 地图缓存 | `INTEGRATION_MAP_CACHE_SECONDS` | `600` | 秒 |
 | 失败冷却 | `INTEGRATION_MAP_FAILURE_COOLDOWN` | `60` | 秒，期间用本地兜底 |
+| 编辑器站点 | `MAP_EDITOR_BASE_URL` | `http://115.159.67.12:8080` | 管理台「地图管理」内嵌的地图编辑器前端 |
+| 编辑器鉴权服务 | `MAP_EDITOR_AUTH_BASE_URL` | `http://115.159.67.12:8081` | 免登录换取编辑器令牌用 |
+| 编辑器集成账号 | `MAP_EDITOR_ACCOUNT` / `MAP_EDITOR_PASSWORD` | `super_admin` / 开发默认值 | **只保存在服务端**，生产请通过环境变量覆盖 |
+| 编辑器落地菜单 | `MAP_EDITOR_ENTRY_PATH` | `/map-locator` | 免登录后直达「地图及定位管理 / 地图列表」 |
 
 生产环境至少覆盖：
 
@@ -200,6 +204,14 @@ export INTEGRATION_ENC_KEY='<外部凭据加密密钥>'
 - 读取：`GET /api/integrations/credentials/CHUNENG_MAP` 回状态与掩码；需要明文时显式 `GET /api/integrations/credentials/CHUNENG_MAP/secret`。
 - 地图接口按缓存周期解密调用源系统，用完即弃，不缓存明文、不写日志。
 - 密钥变更会导致已有密文无法解密，此时重新 `PUT` 一次凭据即可。
+
+### 地图编辑器免登录集成（管理台「地图管理」）
+
+- 管理台「地图管理」页提供「打开地图编辑器」入口，新标签页打开桥接页 `#/admin/editor-sso`。
+- 桥接页调用 `GET /api/admin/map-editor/launch`（仅超级管理员）：后端用集成账号经 RSA 加密登录编辑器并返回编辑器本地会话；浏览器拿到的只有编辑器临时令牌，账号密码不出后端。
+- 编辑器前端把登录态存在自身域名 localStorage，因此由本服务在**同源** `/map-editor/*` 反向代理编辑器静态站点（并重写产物内的资源路径、Vite 预加载前缀与 history 路由 base），桥接页写入会话后跳到 `/map-editor/map-locator` 即直达「地图及定位管理 / 地图列表」。
+- 编辑器自身的业务接口（`115.159.67.12:8081~8090`）仍由浏览器直连，服务端已按请求来源回显 CORS。
+- **生产部署注意**：前端静态站点若由 nginx 等网关提供，需要把 `/map-editor/` 一并转发到本后端（与 `/api/` 同级），否则同源会话无法成立；前端 Service Worker 已排除 `/map-editor` 导航回退。
 
 ---
 

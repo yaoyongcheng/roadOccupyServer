@@ -60,6 +60,8 @@ func main() {
 		Snapshots:   snapshots,
 		Credentials: credentials,
 		Reasons:     svc.NewReasonHistoryService(store),
+		Admin:       svc.NewAdminService(store, cfg, snapshots),
+		MapEditor:   svc.NewMapEditorService(cfg),
 		Store:       store,
 	}
 

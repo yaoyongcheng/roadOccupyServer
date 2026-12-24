@@ -42,6 +42,16 @@ type Integration struct {
 	MapFailureCooldownSecond int64
 }
 
+// MapEditor 内嵌的「工地数字地图管理云平台」编辑器配置。
+// 管理台「地图管理」通过跳转链接免登录进入编辑器，账号密码只保存在服务端。
+type MapEditor struct {
+	BaseURL     string
+	AuthBaseURL string
+	Account     string
+	Password    string
+	EntryPath   string
+}
+
 type Config struct {
 	ServerPort int
 	DBHost     string
@@ -54,6 +64,7 @@ type Config struct {
 	Occupy      Occupy
 	Cors        Cors
 	Integration Integration
+	MapEditor   MapEditor
 }
 
 func env(key, fallback string) string {
@@ -119,6 +130,13 @@ func Load() (*Config, error) {
 			MapVersionID:             envInt64("INTEGRATION_MAP_VERSION_ID", 166),
 			MapCacheSeconds:          envInt64("INTEGRATION_MAP_CACHE_SECONDS", 600),
 			MapFailureCooldownSecond: envInt64("INTEGRATION_MAP_FAILURE_COOLDOWN", 60),
+		},
+		MapEditor: MapEditor{
+			BaseURL:     env("MAP_EDITOR_BASE_URL", "http://115.159.67.12:8080"),
+			AuthBaseURL: env("MAP_EDITOR_AUTH_BASE_URL", "http://115.159.67.12:8081"),
+			Account:     env("MAP_EDITOR_ACCOUNT", "super_admin"),
+			Password:    env("MAP_EDITOR_PASSWORD", "Zj@2025#"),
+			EntryPath:   env("MAP_EDITOR_ENTRY_PATH", "/map-locator"),
 		},
 	}
 	if len([]byte(cfg.Jwt.Secret)) < 32 {

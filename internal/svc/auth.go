@@ -165,6 +165,15 @@ func VerifyPassword(hash, plain string) bool {
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(plain)) == nil
 }
 
+// HashPassword 生成 BCrypt 密码哈希（管理台新增账号 / 重置密码用，与存量账号同一算法与成本）。
+func HashPassword(plain string) (string, error) {
+	hashed, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
+	}
+	return string(hashed), nil
+}
+
 var errNoUser = errors.New("账号不存在")
 
 func tokenFailureCode(failure TokenFailure) core.ErrorCode {

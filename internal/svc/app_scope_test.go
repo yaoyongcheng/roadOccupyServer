@@ -80,3 +80,125 @@ func TestCanAccessApplication(t *testing.T) {
 		t.Fatal("管理员打开自己的单据应放行")
 	}
 }
+
+// 片区经理的单据归属按「首段占道道路」判断，与列表 SQL 的首段子查询同一口径：
+// 跨片区单据归第一条道路所属片区，仅后续路段落在片区内不算命中。
+func TestRoadScopeAllows(t *testing.T) {
+	app := &core.Application{Segments: []core.ApplicationSegment{
+		{FeatureID: "L4461", SortNo: 1},
+		{FeatureID: "L4505", SortNo: 2},
+	}}
+	if roadScopeAllows([]string{"L4461", "L4483"}, app) != true {
+		t.Fatal("首段道路在绑定片区内应放行")
+	}
+	if roadScopeAllows([]string{"L4505"}, app) != false {
+		t.Fatal("仅后续路段在片区内不应放行（首段道路不在绑定片区）")
+	}
+	if roadScopeAllows([]string{}, app) != false {
+		t.Fatal("未绑定任何片区道路时应全部拦截")
+	}
+	if roadScopeAllows([]string{"L4461"}, &core.Application{}) != false {
+		t.Fatal("无占道路段的单据不命中任何片区")
+	}
+	if roadScopeAllows([]string{"L4461"}, nil) != false {
+		t.Fatal("空单据不应放行")
+	}
+}
+
+// 总图进入详情时按详情 VO 首段道路判断是否在绑定片区内（仅用于隐藏审核按钮）：
+// 与 roadScopeAllows 同口径，首段命中才可审核。
+func TestSegmentsInRoadScope(t *testing.T) {
+	segments := []core.SegmentVO{{FeatureID: "L4461"}, {FeatureID: "L4505"}}
+	if !segmentsInRoadScope([]string{"L4461"}, segments) {
+		t.Fatal("首段道路在绑定片区内应命中")
+	}
+	if segmentsInRoadScope([]string{"L4505"}, segments) {
+		t.Fatal("仅后续路段在片区内不应命中")
+	}
+	if segmentsInRoadScope([]string{"L4461"}, nil) {
+		t.Fatal("无路段时不应命中")
+	}
+	if segmentsInRoadScope(nil, segments) {
+		t.Fatal("未绑定片区道路时不应命中")
+	}
+	if segmentsInRoadScope([]string{"L4461"}, []core.SegmentVO{{FeatureID: ""}}) {
+		t.Fatal("首段道路标识为空时不应命中")
+	}
+}
+
+// 从占道总图气泡进入详情：劳务（含通用分包）可只读查看他人待审批 / 预审批 / 已审批单据；
+// 草稿 / 已驳回他人单据与非总图路径仍拒绝。
+func TestCanAccessApplicationFromMap(t *testing.T) {
+	labor := &core.Principal{ID: 1, Role: core.RoleLabor}
+	general := &core.Principal{ID: 2, Role: core.RoleLabor, Unit: "通用分包"}
+	other := &core.Principal{ID: 99, Role: core.RoleLabor}
+
+	for _, status := range []core.AppStatus{core.StatusPending, core.StatusSitePending, core.StatusApproved} {
+		app := &core.Application{OwnerID: other.ID, Status: status}
+		if !canAccessApplicationFromMap(labor, app, true) {
+			t.Fatalf("普通劳务从总图进入应可查看他人 %s 单据", status)
+		}
+		if !canAccessApplicationFromMap(general, app, true) {
+			t.Fatalf("通用分包从总图进入应可查看他人 %s 单据", status)
+		}
+	}
+	for _, status := range []core.AppStatus{core.StatusDraft, core.StatusRejected} {
+		app := &core.Application{OwnerID: other.ID, Status: status}
+		if canAccessApplicationFromMap(labor, app, true) {
+			t.Fatalf("他人 %s 单据不应通过总图入口查看", status)
+		}
+	}
+	open := &core.Application{OwnerID: other.ID, Status: core.StatusPending}
+	if canAccessApplicationFromMap(labor, open, false) {
+		t.Fatal("非总图路径不应放宽他人单据访问")
+	}
+	if canAccessApplicationFromMap(&core.Principal{ID: 3, Role: core.RoleManager}, open, true) {
+		t.Fatal("该放宽仅针对劳务视角")
+	}
+}
+
+// 单据带占道区域时，片区经理只能访问 / 审批绑定片区内的单据：
+// 即使首段道路落在其历史道路范围内，只要占道区域不是其绑定片区也不能放行。
+func TestAreaManagerAllowsByDistrict(t *testing.T) {
+	districtA := int64(1)
+	districtB := int64(2)
+	withA := &core.Application{
+		DistrictID: &districtA,
+		Segments:   []core.ApplicationSegment{{FeatureID: "L4461"}},
+	}
+	withBShared := &core.Application{
+		DistrictID: &districtB,
+		Segments:   []core.ApplicationSegment{{FeatureID: "L4465"}},
+	}
+	legacy := &core.Application{Segments: []core.ApplicationSegment{{FeatureID: "L4461"}}}
+
+	if !areaManagerAllows([]int64{1}, []string{"L4461"}, withA) {
+		t.Fatal("A区经理应可管理 A区 单据")
+	}
+	if areaManagerAllows([]int64{2}, []string{"L4461", "L4465"}, withA) {
+		t.Fatal("B区经理不能管理 A区 单据（即使绑定道路含同一交界路）")
+	}
+	if !areaManagerAllows([]int64{2}, []string{"L4461", "L4465"}, withBShared) {
+		t.Fatal("B区经理应可管理 B区 单据（含交界道路）")
+	}
+	if areaManagerAllows([]int64{1}, []string{"L4461", "L4465"}, withBShared) {
+		t.Fatal("A区经理不能管理 B区 单据")
+	}
+	if !areaManagerAllows(nil, []string{"L4461"}, legacy) {
+		t.Fatal("历史无区域单据仍按首段道路兜底放行")
+	}
+	if areaManagerAllows([]int64{1}, []string{"L4505"}, legacy) {
+		t.Fatal("历史单据首段道路不在范围内时应拦截")
+	}
+
+	voA := []core.SegmentVO{{FeatureID: "L4461"}}
+	if !detailInAreaScope([]int64{1}, nil, &districtA, voA) {
+		t.Fatal("详情 VO 口径：A区经理应可审核 A区 单据")
+	}
+	if detailInAreaScope([]int64{2}, []string{"L4461"}, &districtA, voA) {
+		t.Fatal("详情 VO 口径：B区经理不能审核 A区 单据")
+	}
+	if !detailInAreaScope(nil, []string{"L4461"}, nil, voA) {
+		t.Fatal("详情 VO 口径：历史无区域单据回退首段道路判断")
+	}
+}

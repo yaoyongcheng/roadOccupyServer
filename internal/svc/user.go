@@ -29,7 +29,10 @@ func (s *UserService) Profile(ctx context.Context, principal *core.Principal) (*
 		if user == nil {
 			return core.NewErrorMsg(core.CodeNotFound, "用户不存在")
 		}
-		value := ToUserVO(user)
+		value, err := userVOWithEffectiveRole(ctx, ex, user)
+		if err != nil {
+			return err
+		}
 		vo = &value
 		return nil
 	})
@@ -71,7 +74,10 @@ func (s *UserService) UpdateProfile(ctx context.Context, principal *core.Princip
 		if err := data.UpdateUserProfile(ctx, ex, user.ID, user.Name, user.Unit, user.UnitShort, user.Phone, now); err != nil {
 			return err
 		}
-		value := ToUserVO(user)
+		value, err := userVOWithEffectiveRole(ctx, ex, user)
+		if err != nil {
+			return err
+		}
 		vo = &value
 		return nil
 	})

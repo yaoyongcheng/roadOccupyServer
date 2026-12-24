@@ -88,8 +88,8 @@ func (s *MapService) Site(ctx context.Context) (*core.MapSiteVO, error) {
 }
 
 // Overview 占道总图：按日期 + 时段返回每条道路的着色（full/half/conflict/free）与占道明细。
-// showConflict=false 时（劳务视角）不展示冲突紫色，只按全幅/半幅着色。
-func (s *MapService) Overview(ctx context.Context, date *core.Date, startTime, endTime string,
+// showConflict=false 时不展示冲突紫色，只按全幅/半幅着色；劳务分包与审批角色同口径。
+func (s *MapService) Overview(ctx context.Context, user *core.Principal, date *core.Date, startTime, endTime string,
 	showConflict bool) (*core.OverviewVO, error) {
 	if date == nil || date.IsZero() {
 		value := core.DateOf(time.Now())
@@ -111,6 +111,8 @@ func (s *MapService) Overview(ctx context.Context, date *core.Date, startTime, e
 	if core.ToMinutes(end) < core.ToMinutes(start) {
 		return nil, core.Invalid("结束时间要晚于开始时间")
 	}
+	// 劳务视角总图包含待审批 / 预审批 / 已审批全部开放单据的点位，冲突判定与审批角色同口径
+	laborView := user != nil && user.Role == core.RoleLabor
 	period, _ := core.PeriodWindow(*date, start, end)
 	endDate := core.DateOf(period.End)
 
@@ -130,14 +132,18 @@ func (s *MapService) Overview(ctx context.Context, date *core.Date, startTime, e
 		}
 	}
 
-	// 总图只画「预审批 / 已审批」的点位：这两档才是定稿的占道结论；
+	// 审批视角总图只画「预审批 / 已审批」的点位：这两档才是定稿的占道结论；
 	// 待审批（片区经理环节）不上图，只计数返回，且不参与「一键审批」。
+	// 劳务视角可查看全部待审批 / 预审批 / 已审批单据，待审批也上图（以状态气泡色区分）。
 	summary := core.OverviewSummaryVO{}
 	shown := make([]*core.Application, 0, len(viewApps))
 	for _, app := range viewApps {
 		switch app.Status {
 		case core.StatusPending:
 			summary.Pending++
+			if laborView {
+				shown = append(shown, app)
+			}
 		case core.StatusSitePending:
 			summary.SitePending++
 			shown = append(shown, app)
@@ -352,4 +358,34 @@ func roadSliceOf(app *core.Application, featureID string) (core.ApplicationSegme
 		})
 	}
 	return segment, stops
+}
+
+// Districts 移动端「占道区域」可选项：按 id 正序返回全部片区及其道路范围。
+// 道路范围用于新建申请时按区域过滤占道位置；交界道路可同时归属多个区域。
+func (s *MapService) Districts(ctx context.Context) ([]core.MapDistrictVO, error) {
+	list := make([]core.MapDistrictVO, 0)
+	err := s.store.Read(ctx, func(ex data.Ex) error {
+		districts, _, err := data.ListDistricts(ctx, ex, data.DistrictFilter{Page: 0, Size: 100})
+		if err != nil {
+			return err
+		}
+		for _, district := range districts {
+			roadIDs := district.RoadIDs
+			if roadIDs == nil {
+				roadIDs = make([]string, 0)
+			}
+			list = append(list, core.MapDistrictVO{
+				ID:        district.ID,
+				Name:      district.Name,
+				Color:     district.Color,
+				RoadIDs:   roadIDs,
+				RoadCount: len(roadIDs),
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return list, nil
 }

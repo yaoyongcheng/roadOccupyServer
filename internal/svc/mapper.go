@@ -81,7 +81,7 @@ func (m *ApplicationMapper) ToSummary(ctx context.Context, app *core.Application
 }
 
 func (m *ApplicationMapper) ToDetail(ctx context.Context, app *core.Application, complaints []core.ComplaintVO,
-	conflicts []core.ConflictHitVO, user *core.Principal) (core.ApplicationDetailVO, error) {
+	conflicts []core.ConflictHitVO, user *core.Principal, stages processNodeStatusSet) (core.ApplicationDetailVO, error) {
 	segments, err := m.Segments(ctx, app)
 	if err != nil {
 		return core.ApplicationDetailVO{}, err
@@ -110,6 +110,7 @@ func (m *ApplicationMapper) ToDetail(ctx context.Context, app *core.Application,
 		Contact:           app.Contact,
 		Phone:             app.Phone,
 		Reason:            app.Reason,
+		DistrictID:        app.DistrictID,
 		Purpose:           app.Purpose,
 		ApplyDate:         app.ApplyDate,
 		ApplyEndDate:      app.ApplyEndDate,
@@ -130,7 +131,7 @@ func (m *ApplicationMapper) ToDetail(ctx context.Context, app *core.Application,
 		Conflicts:         conflicts,
 		AreaApproval:      m.AreaApproval(app),
 		Approval:          m.Approval(app),
-		Actions:           Actions(app, user),
+		Actions:           actionsWithStages(app, user, stages),
 		Conflict:          len(conflicts) > 0,
 	}, nil
 }
@@ -289,21 +290,27 @@ func SlotText(app *core.Application) string {
 	return app.SlotText()
 }
 
-// Actions 按钮可用状态。
-// 审批按钮按「当前处在哪一级」给：片区经理只能批 PENDING，场保部只能批 SITE_PENDING，
-// 越级由服务层和这里双重拦住。
+// Actions 按钮可用状态（按默认节点状态配置计算）。
 func Actions(app *core.Application, user *core.Principal) core.ActionFlagsVO {
+	return actionsWithStages(app, user, defaultProcessNodeStatusSet())
+}
+
+// actionsWithStages 按钮可用状态。
+// 审批按钮按「当前处在哪一级」给：片区经理只能批其节点配置的审批前状态，
+// 场保部只能批场保部节点配置的审批前状态，越级由服务层和这里双重拦住。
+func actionsWithStages(app *core.Application, user *core.Principal, stages processNodeStatusSet) core.ActionFlagsVO {
 	owner := app.OwnerID == user.ID
 	approver := user.IsApprover()
 	manager := user.IsManager()
 	status := app.Status
 	return core.ActionFlagsVO{
-		CanWithdraw: owner && !approver && status == core.StatusPending,
+		// 通用分包人员隐藏撤回入口且不能撤回任何申请；普通劳务仅可撤回本人待审批单据
+		CanWithdraw: owner && !approver && !user.IsGeneralSubcontractor() && status == core.StatusPending,
 		CanResubmit: owner && !approver && status == core.StatusRejected,
 		CanContinue: owner && !approver && status == core.StatusDraft,
 		CanComplain: owner && !approver && status != core.StatusDraft,
-		CanApprove: (user.IsAreaManager() && status == core.StatusPending) ||
-			(manager && status == core.StatusSitePending),
+		CanApprove: (user.IsAreaManager() && status == stages.AreaApproval.Before) ||
+			(manager && status == stages.SiteApproval.Before),
 		CanEdit: manager && (status == core.StatusPending || status == core.StatusSitePending ||
 			status == core.StatusApproved),
 	}

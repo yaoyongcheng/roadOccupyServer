@@ -68,11 +68,15 @@ func (v VehicleRequest) CountValue() int {
 
 type ApplicationSaveRequest struct {
 	ApplicantUnit string `json:"applicantUnit"`
-	Contact       string `json:"contact"`
-	Phone         string `json:"phone"`
-	Reason        string `json:"reason"`
-	Purpose       string `json:"purpose"`
-	ApplyDate     string `json:"applyDate"`
+	// UnitShort 申请单位四字展示名（移动端申请页可由劳务自定义修改）；为空时按单位全称自动匹配 / 生成别名。
+	UnitShort string `json:"unitShort"`
+	Contact   string `json:"contact"`
+	Phone     string `json:"phone"`
+	Reason    string `json:"reason"`
+	Purpose   string `json:"purpose"`
+	// DistrictID 占道区域（A/B/C/D 片区 id）：移动端新建时随单保存，用于详情展示与片区经理审批范围。
+	DistrictID *int64 `json:"districtId"`
+	ApplyDate  string `json:"applyDate"`
 	// ApplyEndDate 跨日时段的结束日期；不传表示当日单据。
 	ApplyEndDate  string           `json:"applyEndDate"`
 	StartTime     string           `json:"startTime"`

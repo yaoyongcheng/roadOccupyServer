@@ -159,19 +159,21 @@ type ApplicationSummaryVO struct {
 }
 
 type ApplicationDetailVO struct {
-	ID                int64           `json:"id"`
-	Code              string          `json:"code"`
-	Status            string          `json:"status"`
-	StatusLabel       string          `json:"statusLabel"`
-	StatusSentence    string          `json:"statusSentence"`
-	Source            string          `json:"source"`
-	SourceLabel       string          `json:"sourceLabel"`
-	OwnerID           int64           `json:"ownerId"`
-	ApplicantUnit     string          `json:"applicantUnit"`
-	UnitShort         string          `json:"unitShort"`
-	Contact           string          `json:"contact"`
-	Phone             string          `json:"phone"`
-	Reason            string          `json:"reason"`
+	ID             int64  `json:"id"`
+	Code           string `json:"code"`
+	Status         string `json:"status"`
+	StatusLabel    string `json:"statusLabel"`
+	StatusSentence string `json:"statusSentence"`
+	Source         string `json:"source"`
+	SourceLabel    string `json:"sourceLabel"`
+	OwnerID        int64  `json:"ownerId"`
+	ApplicantUnit  string `json:"applicantUnit"`
+	UnitShort      string `json:"unitShort"`
+	Contact        string `json:"contact"`
+	Phone          string `json:"phone"`
+	Reason         string `json:"reason"`
+	// DistrictID 占道区域（road_district.id）：详情 / 审批详情在「申请原因」下方展示。
+	DistrictID        *int64          `json:"districtId,omitempty"`
 	Purpose           string          `json:"purpose"`
 	ApplyDate         Date            `json:"applyDate"`
 	ApplyEndDate      *Date           `json:"applyEndDate,omitempty"`
@@ -246,6 +248,8 @@ type MetaVO struct {
 	MaxPhotos              int            `json:"maxPhotos"`
 	ConflictOverlapMinutes int            `json:"conflictOverlapMinutes"`
 	Deadline               string         `json:"deadline"`
+	// Legends 启用中的地图图例配置（车辆图例 + 道路图例，移动端读取后渲染图例与点位样式）。
+	Legends []MapLegendVO `json:"legends"`
 }
 
 /* -------------------------------- 地图 -------------------------------- */
@@ -296,6 +300,12 @@ type MapSiteVO struct {
 	Base        *MapBaseVO     `json:"base"`
 	Features    []MapFeatureVO `json:"features"`
 	Labels      []MapLabelVO   `json:"labels"`
+}
+
+// MapVersionVO 当前地图快照的轻量版本标识：移动端定时探测地图是否已更新。
+type MapVersionVO struct {
+	SnapshotID int64      `json:"snapshotId"`
+	UpdatedAt  *Timestamp `json:"updatedAt,omitempty"`
 }
 
 type MapSnapshotVO struct {
@@ -456,6 +466,9 @@ type LiveMapVO struct {
 	FullCount int           `json:"fullCount"`
 	HalfCount int           `json:"halfCount"`
 	RoadCount int           `json:"roadCount"`
+	// MapUpdatedAt 当前地图快照的同步时间（与 /api/map/site 的 updatedAt 同值）。
+	// 实时地图前端据此判断管理台是否重新同步过地图，变了就自动重拉底图与道路要素，不用整页刷新。
+	MapUpdatedAt *Timestamp `json:"mapUpdatedAt,omitempty"`
 }
 
 type CredentialVO struct {
@@ -482,6 +495,15 @@ type CredentialSecretVO struct {
 // ReasonHistoryVO 当前用户最近使用的申请原因（最新在前，最多 5 条）。
 type ReasonHistoryVO struct {
 	Items []string `json:"items"`
+}
+
+// ApplicationFieldHistoryVO 当前用户申请表单历史填写记录（最新在前），
+// 字段名对应表单里的申请单位（四字展示名 / 全称）、联系人、联系电话。
+type ApplicationFieldHistoryVO struct {
+	UnitShorts     []string `json:"unitShorts"`
+	ApplicantUnits []string `json:"applicantUnits"`
+	Contacts       []string `json:"contacts"`
+	Phones         []string `json:"phones"`
 }
 
 /* -------------------------------- 分页 -------------------------------- */
@@ -511,4 +533,14 @@ func NewPage[T any](items []T, page, size int, total int64) PageResult[T] {
 		TotalPages: totalPages,
 		HasNext:    page+1 < totalPages,
 	}
+}
+
+// MapDistrictVO 移动端占道区域选项：片区名称 / 颜色 / 道路范围。
+// 一个区域可包含多条道路，交界道路允许同时出现在多个区域中。
+type MapDistrictVO struct {
+	ID        int64    `json:"id"`
+	Name      string   `json:"name"`
+	Color     string   `json:"color"`
+	RoadIDs   []string `json:"roadIds"`
+	RoadCount int      `json:"roadCount"`
 }

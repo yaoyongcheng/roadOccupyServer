@@ -178,6 +178,19 @@ func UnitAlias(unit string, taken map[string]bool) string {
 	return base
 }
 
+// UnitShortMaxRunes 申请单位三字名/四字名的最大字符数（与移动端申请页输入限制一致）。
+const UnitShortMaxRunes = 4
+
+// UnitShortText 规范化用户在申请页填写的申请单位展示名：去掉首尾空白后必须为 1~4 个字符。
+// 第二返回值为 false 表示不合法（空串或超过 4 个字）。
+func UnitShortText(value string) (string, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" || utf8.RuneCountInString(value) > UnitShortMaxRunes {
+		return "", false
+	}
+	return value, true
+}
+
 // GuessShort 兼容旧调用：返回四字别名（已存在唯一性需求时用 UnitAlias）。
 func GuessShort(unit string) string {
 	return UnitAlias(unit, nil)
@@ -349,8 +362,8 @@ func contains(values []string, target string) bool {
 	return false
 }
 
-func IsValidPurpose(purpose string) bool     { return contains(Purposes, purpose) }
+func IsValidPurpose(purpose string) bool { return contains(Purposes, purpose) }
 func IsValidVehicleType(t string) bool {
 	return contains(VehicleTypes, t) || contains(legacyVehicleTypes, t)
 }
-func IsValidMeasure(measure string) bool     { return contains(SafetyMeasures, measure) }
+func IsValidMeasure(measure string) bool { return contains(SafetyMeasures, measure) }

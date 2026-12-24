@@ -16,18 +16,22 @@ import (
 
 // publicPaths 仅认证流程自身与运维端点放行，其余接口一律要求令牌。
 var publicPaths = map[string]bool{
-	"/api/auth/login":  true,
-	"/api/auth/logout": true,
+	"/api/auth/login":   true,
+	"/api/auth/logout":  true,
 	"/api/auth/refresh": true,
-	"/api/health":      true,
-	"/api/ready":       true,
-	"/actuator/health": true,
-	"/actuator/info":   true,
-	"/error":           true,
+	"/api/health":       true,
+	"/api/ready":        true,
+	"/actuator/health":  true,
+	"/actuator/info":    true,
+	"/error":            true,
 }
 
 func isPublicPath(path string) bool {
 	if publicPaths[path] {
+		return true
+	}
+	// 地图编辑器静态站点走同源代理，页面与资源本身不带业务令牌（其接口由编辑器服务自行鉴权）
+	if path == svc.MapEditorProxyPrefix || strings.HasPrefix(path, svc.MapEditorProxyPrefix+"/") {
 		return true
 	}
 	return strings.HasPrefix(path, "/v3/api-docs") || strings.HasPrefix(path, "/swagger-ui")
@@ -139,7 +143,11 @@ func withAuth(store *data.Store, tokens *svc.JwtProvider, next http.Handler) htt
 			if user == nil || !user.Enabled {
 				return errDisabledAccount
 			}
-			principal = svc.PrincipalOf(user)
+			effectiveRole, err := data.ResolveBaseRole(r.Context(), ex, string(user.Role))
+			if err != nil {
+				return err
+			}
+			principal = svc.PrincipalOfWithRole(user, effectiveRole)
 			return nil
 		})
 		if err == errDisabledAccount {

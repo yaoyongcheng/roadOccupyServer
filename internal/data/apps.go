@@ -11,12 +11,13 @@ import (
 	"roadoccupy.local/server/internal/core"
 )
 
-// applicationColumns 查询申请单：unit_short 优先读取 sys_user 中同单位账号维护的别名，
-// 缺失时（如管理员补录的外部单位尚无账号）回退到 occupy_application.unit_short 副本。
+// applicationColumns 查询申请单：unit_short 优先取单据自身保存的四字展示名
+// （移动端申请页可自定义修改，随单保存）；单据缺失时再回退读取 sys_user 中
+// 同单位账号维护的别名（如管理员补录的外部单位尚无账号）。
 const applicationColumns = `a.id, a.code, a.owner_id, a.applicant_unit,
-	coalesce((select su.unit_short from sys_user su where su.unit = a.applicant_unit and su.unit_short <> '' order by su.id limit 1), a.unit_short) as unit_short,
+	coalesce(nullif(a.unit_short, ''), (select su.unit_short from sys_user su where su.unit = a.applicant_unit and su.unit_short <> '' order by su.id limit 1), '') as unit_short,
 	a.contact, a.phone,
-	a.reason, a.purpose, a.apply_date, a.apply_end_date, a.start_time, a.end_time, a.default_occupy, a.status, a.source,
+	a.reason, a.district_id, a.purpose, a.apply_date, a.apply_end_date, a.start_time, a.end_time, a.default_occupy, a.status, a.source,
 	a.remark, a.submitted_at,
 	a.area_approver_id, a.area_approver_name, a.area_approver_dept, a.area_approved_at, a.area_opinion, a.area_action,
 	a.approver_id, a.approver_name, a.approver_dept, a.approved_at,
@@ -37,13 +38,18 @@ type AppFilter struct {
 	ExcludeExpiredPending bool
 	// Now 判断申请时段是否过期的当前时刻；为零值时取 time.Now()。
 	Now time.Time
-	// HasRoadScope / RoadScopeIDs 片区经理的管辖道路范围：只保留「第一条占道
+	// HasRoadScope / RoadScopeIDs 片区经理的管辖范围（历史口径）：只保留「第一条占道
 	// 道路」（occupy_segment 按 sort_no, id 排序的首段）落在这些道路上的申请。
 	// 同一张单跨多个片区时按首段道路归属唯一片区，其余片区的经理不可见；
 	// RoadScopeIDs 为空表示该账号未配置管辖道路，此时任何单据都不可见
 	// （而不是退化成查看全部）。
-	HasRoadScope bool
-	RoadScopeIDs []string
+	//
+	// DistrictScopeIDs 为片区经理绑定片区的 id：单据带占道区域（district_id）时
+	// 以占道区域归属为准，只有区域在 DistrictScopeIDs 内的单据才可见 / 可审批；
+	// 历史单据 district_id 为空时继续按首段道路（RoadScopeIDs）兜底。
+	HasRoadScope     bool
+	RoadScopeIDs     []string
+	DistrictScopeIDs []int64
 }
 
 // applicationPeriodEndSQL 申请时段的结束时刻（固定收盘钟点 18:00）。
@@ -75,21 +81,33 @@ func buildAppWhere(filter AppFilter) (string, []any) {
 		clauses = append(clauses, "a.owner_id = ?")
 		args = append(args, *filter.OwnerID)
 	}
-	// 片区经理管辖道路：只看申请单「第一条占道道路」的归属片区，
-	// 即使单据同时选了其他片区的道路，也只归第一条道路所属的片区经理。
+	// 片区经理管辖范围：单据带占道区域（district_id）时按区域归属（只有绑定该区域的
+	// 经理可见 / 可审批）；历史单据 district_id 为空时回退按「第一条占道道路」归属。
 	// 与状态 / 关键字 / 日期等条件同处一条 WHERE，列表 total、分页和筛选共用。
 	if filter.HasRoadScope {
-		if len(filter.RoadScopeIDs) == 0 {
-			clauses = append(clauses, "1 = 0")
-		} else {
+		scopeClauses := make([]string, 0, 2)
+		if len(filter.DistrictScopeIDs) > 0 {
+			placeholders := make([]string, 0, len(filter.DistrictScopeIDs))
+			for _, id := range filter.DistrictScopeIDs {
+				placeholders = append(placeholders, "?")
+				args = append(args, id)
+			}
+			scopeClauses = append(scopeClauses, "a.district_id in ("+strings.Join(placeholders, ", ")+")")
+		}
+		if len(filter.RoadScopeIDs) > 0 {
 			placeholders := make([]string, 0, len(filter.RoadScopeIDs))
 			for _, roadID := range filter.RoadScopeIDs {
 				placeholders = append(placeholders, "?")
 				args = append(args, roadID)
 			}
-			clauses = append(clauses,
-				"(select s_scope.feature_id from occupy_segment s_scope where s_scope.application_id = a.id order by s_scope.sort_no, s_scope.id limit 1) in ("+
-					strings.Join(placeholders, ", ")+")")
+			scopeClauses = append(scopeClauses,
+				"(a.district_id is null and (select s_scope.feature_id from occupy_segment s_scope where s_scope.application_id = a.id order by s_scope.sort_no, s_scope.id limit 1) in ("+
+					strings.Join(placeholders, ", ")+"))")
+		}
+		if len(scopeClauses) == 0 {
+			clauses = append(clauses, "1 = 0")
+		} else {
+			clauses = append(clauses, "("+strings.Join(scopeClauses, " or ")+")")
 		}
 	}
 	// 未指定状态时（列表「全部」Tab）把条件收敛到合法枚举内：
@@ -191,10 +209,10 @@ func scanApplication(row interface{ Scan(...any) error }) (*core.Application, er
 	var defaultOccupy, status, source string
 	var remark, approverName, approverDept, approvalOpinion, approvalAction, adjustNote sql.NullString
 	var areaApproverName, areaApproverDept, areaOpinion, areaAction sql.NullString
-	var approverID, areaApproverID sql.NullInt64
+	var districtID, approverID, areaApproverID sql.NullInt64
 	var submittedAt, approvedAt, areaApprovedAt sql.NullTime
 	err := row.Scan(&app.ID, &app.Code, &app.OwnerID, &app.ApplicantUnit, &app.UnitShort, &app.Contact,
-		&app.Phone, &app.Reason, &app.Purpose, &applyDate, &applyEndDate, &app.StartTime, &app.EndTime,
+		&app.Phone, &app.Reason, &districtID, &app.Purpose, &applyDate, &applyEndDate, &app.StartTime, &app.EndTime,
 		&defaultOccupy, &status, &source, &remark, &submittedAt,
 		&areaApproverID, &areaApproverName, &areaApproverDept, &areaApprovedAt, &areaOpinion, &areaAction,
 		&approverID, &approverName, &approverDept, &approvedAt, &approvalOpinion, &approvalAction, &adjustNote,
@@ -207,6 +225,7 @@ func scanApplication(row interface{ Scan(...any) error }) (*core.Application, er
 		app.ApplyEndDate = &end
 	}
 	app.DefaultOccupy = core.OccupyType(defaultOccupy)
+	app.DistrictID = int64Ptr(districtID)
 	app.Status = core.AppStatus(status)
 	app.Source = core.OccupySource(source)
 	app.Remark = strPtr(remark)
@@ -410,10 +429,17 @@ func FindApplicationsByIDs(ctx context.Context, ex Ex, ids []int64) ([]*core.App
 	return apps, nil
 }
 
-// AreaManagerRoadIDs 读取片区经理名下管辖道路的 feature_id 列表（按 id 排序，结果稳定）。
+// AreaManagerRoadIDs 读取片区经理名下「绑定片区」包含的道路 feature_id 列表（按 id 排序，结果稳定）。
+//
+// 数据来源为 road_district_user（片区—账号绑定）→ road_district_road（片区道路范围）；
+// 未绑定任何片区或片区未配置道路时返回空集合（该账号在占道审批 / 申请列表中看不到单据）。
 func AreaManagerRoadIDs(ctx context.Context, ex Ex, userID int64) ([]string, error) {
 	rows, err := ex.QueryContext(ctx,
-		`select feature_id from area_manager_road where user_id = ? order by feature_id`, userID)
+		`select distinct rdr.feature_id
+		 from road_district_user rdu
+		 join road_district_road rdr on rdr.district_id = rdu.district_id
+		 where rdu.user_id = ?
+		 order by rdr.feature_id`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -421,6 +447,26 @@ func AreaManagerRoadIDs(ctx context.Context, ex Ex, userID int64) ([]string, err
 	ids := make([]string, 0)
 	for rows.Next() {
 		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// AreaManagerDistrictIDs 片区经理绑定的片区 id（road_district_user）。
+// 单据带占道区域时，片区经理只能查看 / 审批区域在本列表内的单据。
+func AreaManagerDistrictIDs(ctx context.Context, ex Ex, userID int64) ([]int64, error) {
+	rows, err := ex.QueryContext(ctx,
+		`select distinct rdu.district_id from road_district_user rdu where rdu.user_id = ? order by rdu.district_id`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make([]int64, 0)
+	for rows.Next() {
+		var id int64
 		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
@@ -629,13 +675,14 @@ func UnitAliasMap(ctx context.Context, ex Ex, excludeID int64) (map[string]strin
 
 func InsertApplication(ctx context.Context, ex Ex, app *core.Application) (int64, error) {
 	res, err := ex.ExecContext(ctx,
-		`insert into occupy_application (code, owner_id, applicant_unit, unit_short, contact, phone, reason, purpose,
+		`insert into occupy_application (code, owner_id, applicant_unit, unit_short, contact, phone, reason, purpose, district_id,
 			apply_date, apply_end_date, start_time, end_time, default_occupy, status, source, remark, submitted_at,
 			area_approver_id, area_approver_name, area_approver_dept, area_approved_at, area_opinion, area_action,
 			approver_id, approver_name, approver_dept, approved_at, approval_opinion, approval_action,
 			adjust_note, created_at, updated_at)
-		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		app.Code, app.OwnerID, app.ApplicantUnit, app.UnitShort, app.Contact, app.Phone, app.Reason, app.Purpose,
+		nullableID(app.DistrictID),
 		string(app.ApplyDate), nullableDate(app.ApplyEndDate), app.StartTime, app.EndTime, string(app.DefaultOccupy),
 		string(app.Status), string(app.Source), nullableString(app.Remark), nullableStamp(app.SubmittedAt),
 		nullableID(app.AreaApproverID), nullableString(app.AreaApproverName), nullableString(app.AreaApproverDept),
@@ -652,14 +699,14 @@ func InsertApplication(ctx context.Context, ex Ex, app *core.Application) (int64
 func UpdateApplication(ctx context.Context, ex Ex, app *core.Application) error {
 	_, err := ex.ExecContext(ctx,
 		`update occupy_application set applicant_unit = ?, unit_short = ?, contact = ?, phone = ?, reason = ?,
-			purpose = ?, apply_date = ?, apply_end_date = ?, start_time = ?, end_time = ?, default_occupy = ?,
+			purpose = ?, district_id = ?, apply_date = ?, apply_end_date = ?, start_time = ?, end_time = ?, default_occupy = ?,
 			status = ?, source = ?, remark = ?, submitted_at = ?,
 			area_approver_id = ?, area_approver_name = ?, area_approver_dept = ?, area_approved_at = ?,
 			area_opinion = ?, area_action = ?,
 			approver_id = ?, approver_name = ?, approver_dept = ?, approved_at = ?, approval_opinion = ?,
 			approval_action = ?, adjust_note = ?, updated_at = ?
 		 where id = ?`,
-		app.ApplicantUnit, app.UnitShort, app.Contact, app.Phone, app.Reason, app.Purpose, string(app.ApplyDate),
+		app.ApplicantUnit, app.UnitShort, app.Contact, app.Phone, app.Reason, app.Purpose, nullableID(app.DistrictID), string(app.ApplyDate),
 		nullableDate(app.ApplyEndDate), app.StartTime, app.EndTime, string(app.DefaultOccupy), string(app.Status),
 		string(app.Source), nullableString(app.Remark), nullableStamp(app.SubmittedAt),
 		nullableID(app.AreaApproverID), nullableString(app.AreaApproverName), nullableString(app.AreaApproverDept),

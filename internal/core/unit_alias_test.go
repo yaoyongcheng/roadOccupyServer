@@ -5,6 +5,28 @@ import (
 	"unicode/utf8"
 )
 
+func TestUnitShortText(t *testing.T) {
+	cases := []struct {
+		input string
+		want  string
+		ok    bool
+	}{
+		{" 通用分包 ", "通用分包", true},
+		{"挖机", "挖机", true},
+		{"   ", "", false},
+		{"", "", false},
+		{"一二三四五", "", false},
+		{"一二三四五 ", "", false},
+		{"A1作业车", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := UnitShortText(tc.input)
+		if ok != tc.ok || got != tc.want {
+			t.Fatalf("UnitShortText(%q) = (%q, %v), want (%q, %v)", tc.input, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
 func TestUnitAliasFourRunesUnique(t *testing.T) {
 	units := []string{
 		"", "中建三局劳务", "中建三局安装", "中建三局钢构", "浙江建工混凝土",
