@@ -113,7 +113,7 @@ var permissionScopeSeeds = []permissionScopeSeed{
 						Key:         "mobile.map.overview",
 						Label:       "占道总图",
 						Path:        "/map",
-						Description: "按日期与时段查看占道汇总，场保部可一键审批",
+						Description: "按日期与时段查看占道汇总；劳务分包（含通用分包）只读查看，场保部可一键审批",
 						Children:    []permissionTreeSeed{permLeaf("map.overview")},
 					},
 				},

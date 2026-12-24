@@ -113,6 +113,8 @@ func (s *AdminService) CreateRole(ctx context.Context, req *RoleCreateRequest) (
 			}
 			return err
 		}
+		// 劳务分包基础角色在移动端固定可只读查看占道总图：新建时自动补齐 map.overview
+		permissions = withRequiredRolePermissions(baseRole, permissions)
 		if len(permissions) > 0 {
 			codes, err := validatePermissionCodes(ctx, ex, permissions)
 			if err != nil {
@@ -188,6 +190,10 @@ func (s *AdminService) UpdateRolePermissions(ctx context.Context, roleCode strin
 		}
 		codes, err := validatePermissionCodes(ctx, ex, req.PermissionCodes)
 		if err != nil {
+			return err
+		}
+		// 管理台授权结果需与移动端可见性一致：劳务分包口径角色必须保留 map.overview
+		if err := validateRolePermissionConsistency(role, codes); err != nil {
 			return err
 		}
 		if err := data.ReplaceRolePermissions(ctx, ex, roleCode, codes, time.Now()); err != nil {
