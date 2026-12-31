@@ -91,7 +91,7 @@ func (s *SourceMapService) build(ctx context.Context) (*SourceSnapshot, error) {
 	site := &core.MapSiteVO{
 		Version:     "v6",
 		Generator:   "v6-live",
-		ProjectName: "武汉楚能二期项目",
+		ProjectName: projectSiteName(ctx),
 		UpdatedAt:   core.Stamp(time.Now()),
 		Base: &core.MapBaseVO{
 			Kind:    "svg",

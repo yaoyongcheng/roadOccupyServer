@@ -269,7 +269,7 @@ func (s *AdminService) UpdateAccountPermissions(ctx context.Context, id int64,
 	}
 	var result *core.AccountAuthorizationVO
 	err := s.store.Write(ctx, func(ex data.Ex) error {
-		user, err := data.FindUserByID(ctx, ex, id)
+		user, err := data.FindUserByIDInProject(ctx, ex, id)
 		if err != nil {
 			return err
 		}

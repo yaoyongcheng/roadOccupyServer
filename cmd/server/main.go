@@ -14,6 +14,7 @@ import (
 
 	"roadoccupy.local/server/internal/config"
 	"roadoccupy.local/server/internal/data"
+	"roadoccupy.local/server/internal/project"
 	"roadoccupy.local/server/internal/svc"
 	"roadoccupy.local/server/internal/web"
 )
@@ -26,11 +27,28 @@ func main() {
 		log.Fatalf("配置校验失败：%v", err)
 	}
 
+	registry, err := project.Load(cfg.ProjectConfigPath)
+	if err != nil {
+		log.Fatalf("项目配置加载失败：%v", err)
+	}
+	project.SetRegistry(registry)
+
 	store, err := data.Open(cfg)
 	if err != nil {
 		log.Fatalf("数据库连接失败：%v", err)
 	}
 	defer store.Close()
+
+	// 为每个启用项目补齐内置流程节点与默认图例基线（幂等，不覆盖已有配置）。
+	for _, item := range registry.EnabledProjects() {
+		code := item.Code
+		if err := store.Write(context.Background(), func(ex data.Ex) error {
+			return data.EnsureProjectBaseline(context.Background(), ex, code)
+		}); err != nil {
+			log.Fatalf("项目 %s 基线数据初始化失败：%v", code, err)
+		}
+	}
+	log.Printf("项目配置加载完成：默认项目 %s，启用项目 %d 个", registry.DefaultCode, len(registry.EnabledProjects()))
 
 	credentials, err := svc.NewCredentialService(store, cfg)
 	if err != nil {

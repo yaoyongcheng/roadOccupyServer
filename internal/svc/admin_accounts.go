@@ -187,7 +187,7 @@ func (s *AdminService) CreateAccount(ctx context.Context, req *AccountCreateRequ
 			}
 			return err
 		}
-		created, err := data.FindUserByID(ctx, ex, id)
+		created, err := data.FindUserByIDInProject(ctx, ex, id)
 		if err != nil {
 			return err
 		}
@@ -214,7 +214,7 @@ func (s *AdminService) UpdateAccount(ctx context.Context, id int64, req *Account
 	role := core.Role(strings.ToUpper(strings.TrimSpace(req.Role)))
 	var vo *core.AdminAccountVO
 	err := s.store.Write(ctx, func(ex data.Ex) error {
-		user, err := data.FindUserByID(ctx, ex, id)
+		user, err := data.FindUserByIDInProject(ctx, ex, id)
 		if err != nil {
 			return err
 		}
@@ -298,7 +298,7 @@ func (s *AdminService) UpdateAccount(ctx context.Context, id int64, req *Account
 			}
 			return err
 		}
-		saved, err := data.FindUserByID(ctx, ex, id)
+		saved, err := data.FindUserByIDInProject(ctx, ex, id)
 		if err != nil {
 			return err
 		}
@@ -320,7 +320,7 @@ func (s *AdminService) SetAccountEnabled(ctx context.Context, id int64, enabled 
 	}
 	var vo *core.AdminAccountVO
 	err := s.store.Write(ctx, func(ex data.Ex) error {
-		user, err := data.FindUserByID(ctx, ex, id)
+		user, err := data.FindUserByIDInProject(ctx, ex, id)
 		if err != nil {
 			return err
 		}
@@ -354,7 +354,7 @@ func (s *AdminService) SetAccountEnabled(ctx context.Context, id int64, enabled 
 				return err
 			}
 		}
-		saved, err := data.FindUserByID(ctx, ex, id)
+		saved, err := data.FindUserByIDInProject(ctx, ex, id)
 		if err != nil {
 			return err
 		}
@@ -378,7 +378,7 @@ func (s *AdminService) DeleteAccount(ctx context.Context, id int64, operator *co
 		return core.State("不能删除当前登录账号")
 	}
 	return s.store.Write(ctx, func(ex data.Ex) error {
-		user, err := data.FindUserByID(ctx, ex, id)
+		user, err := data.FindUserByIDInProject(ctx, ex, id)
 		if err != nil {
 			return err
 		}

@@ -62,7 +62,7 @@ func (s *MapService) Site(ctx context.Context) (*core.MapSiteVO, error) {
 	site := &core.MapSiteVO{
 		Version:     "1.0",
 		Generator:   "",
-		ProjectName: "",
+		ProjectName: projectSiteName(ctx),
 		Features:    features,
 		Labels:      make([]core.MapLabelVO, 0),
 		Base: &core.MapBaseVO{
@@ -74,7 +74,9 @@ func (s *MapService) Site(ctx context.Context) (*core.MapSiteVO, error) {
 	if base != nil {
 		site.Version = base.Version
 		site.Generator = base.Generator
-		site.ProjectName = base.ProjectName
+		if strings.TrimSpace(base.ProjectName) != "" {
+			site.ProjectName = base.ProjectName
+		}
 		site.UpdatedAt = base.MapUpdatedAt
 		if base.BaseKind != "" {
 			site.Base.Kind = base.BaseKind
@@ -157,11 +159,11 @@ func (s *MapService) Overview(ctx context.Context, user *core.Principal, date *c
 	for _, road := range s.roads.All(ctx) {
 		related := make([]*core.Application, 0, 4)
 		for _, app := range viewApps {
-			if _, ok := app.TypeOn(road.FeatureID); ok {
+			if _, ok := appOccupyTypeOnRoad(app, road); ok {
 				related = append(related, app)
 			}
 		}
-		roadConflict := len(related) > 0 && s.conflict.HasConflictOn(road.FeatureID, related)
+		roadConflict := len(related) > 0 && hasConflictOnRoad(s.conflict, road, related)
 		tone := "free"
 		if len(related) > 0 {
 			conflict := showConflict && roadConflict
@@ -169,7 +171,7 @@ func (s *MapService) Overview(ctx context.Context, user *core.Principal, date *c
 			case conflict:
 				tone = "conflict"
 				summary.Conflict++
-			case hasFull(related, road.FeatureID):
+			case hasFullOnRoad(related, road):
 				tone = "full"
 				summary.Full++
 			default:
@@ -190,10 +192,10 @@ func (s *MapService) Overview(ctx context.Context, user *core.Principal, date *c
 				seen[vehicle.VehicleType] = true
 				vehicles = append(vehicles, vehicle.VehicleType)
 			}
-			occupyType, _ := app.TypeOn(road.FeatureID)
+			occupyType, _ := appOccupyTypeOnRoad(app, road)
 			// 状态文案统一走 core.AppStatus.Label()，避免这里再写一套
 			statusLabel := app.Status.Label()
-			segment, stops := roadSliceOf(app, road.FeatureID)
+			segment, stops := roadSliceOfRoad(app, road)
 			appVOs = append(appVOs, core.RoadApplicationVO{
 				ID:            app.ID,
 				Code:          app.Code,
@@ -241,13 +243,53 @@ func (s *MapService) Overview(ctx context.Context, user *core.Principal, date *c
 	}, nil
 }
 
-func hasFull(apps []*core.Application, featureID string) bool {
+// appOccupyTypeOnRoad 单据在该道路（分段道路）上的占道类型。
+// 新单据记录分段 id；历史单据记录原始道路 id，跨片区道路打断后需要按原始道路 id 回退匹配。
+func appOccupyTypeOnRoad(app *core.Application, road *core.Road) (core.OccupyType, bool) {
+	if app == nil || road == nil {
+		return "", false
+	}
+	if occupyType, ok := app.TypeOn(road.FeatureID); ok {
+		return occupyType, true
+	}
+	if road.ParentFeatureID != "" {
+		if occupyType, ok := app.TypeOn(road.ParentFeatureID); ok {
+			return occupyType, true
+		}
+	}
+	return "", false
+}
+
+func hasFullOnRoad(apps []*core.Application, road *core.Road) bool {
 	for _, app := range apps {
-		if occupyType, ok := app.TypeOn(featureID); ok && occupyType == core.OccupyFull {
+		if occupyType, ok := appOccupyTypeOnRoad(app, road); ok && occupyType == core.OccupyFull {
 			return true
 		}
 	}
 	return false
+}
+
+// hasConflictOnRoad 分段道路上这批申请之间是否存在冲突：历史单据挂在原始道路 id 上，
+// 分段后按原始道路 id 回退判定。
+func hasConflictOnRoad(conflict *ConflictService, road *core.Road, apps []*core.Application) bool {
+	if conflict == nil || road == nil {
+		return false
+	}
+	if conflict.HasConflictOn(road.FeatureID, apps) {
+		return true
+	}
+	return road.ParentFeatureID != "" && conflict.HasConflictOn(road.ParentFeatureID, apps)
+}
+
+// roadSliceOfRoad 该单在这条道路上的里程段与车辆点位；历史单据挂在原始道路 id 上时回退匹配。
+func roadSliceOfRoad(app *core.Application, road *core.Road) (core.ApplicationSegment, []core.RoadStopVO) {
+	if road == nil {
+		return core.ApplicationSegment{}, nil
+	}
+	if _, ok := app.TypeOn(road.FeatureID); ok || road.ParentFeatureID == "" {
+		return roadSliceOf(app, road.FeatureID)
+	}
+	return roadSliceOf(app, road.ParentFeatureID)
 }
 
 func toneLabel(tone string) string {

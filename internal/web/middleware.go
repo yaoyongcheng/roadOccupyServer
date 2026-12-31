@@ -11,6 +11,7 @@ import (
 	"roadoccupy.local/server/internal/config"
 	"roadoccupy.local/server/internal/core"
 	"roadoccupy.local/server/internal/data"
+	"roadoccupy.local/server/internal/project"
 	"roadoccupy.local/server/internal/svc"
 )
 
@@ -21,6 +22,7 @@ var publicPaths = map[string]bool{
 	"/api/auth/refresh": true,
 	"/api/health":       true,
 	"/api/ready":        true,
+	"/api/projects":     true,
 	"/actuator/health":  true,
 	"/actuator/info":    true,
 	"/error":            true,
@@ -82,7 +84,7 @@ func withCORS(cfg *config.Config, next http.Handler) http.Handler {
 			// Spring 在 allowedHeaders=* 时会把预检声明的请求头逐个回显（以 <逗号+空格> 连接），这里保持一致。
 			requested := strings.TrimSpace(r.Header.Get("Access-Control-Request-Headers"))
 			if requested == "" {
-				requested = "Authorization,Content-Type,X-Request-Id"
+				requested = "Authorization,Content-Type,X-Request-Id,X-Project-Code"
 			} else {
 				parts := strings.Split(requested, ",")
 				for index, part := range parts {
@@ -103,6 +105,34 @@ func withCORS(cfg *config.Config, next http.Handler) http.Handler {
 			return
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+// withProject 解析请求归属项目并写入上下文。
+// 取值优先级：请求头 X-Project-Code → 查询参数 project → 配置默认项目。
+// 取不到或项目已停用时直接拒绝，避免业务数据误落到默认项目。
+func withProject(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw := strings.TrimSpace(r.Header.Get("X-Project-Code"))
+		if raw == "" {
+			raw = strings.TrimSpace(r.URL.Query().Get("project"))
+		}
+		// 项目清单接口始终返回全部启用项目，忽略可能已失效的当前项目标识。
+		if r.URL.Path == "/api/projects" {
+			raw = ""
+		}
+		registry := project.Current()
+		var resolved *project.Project
+		if raw == "" {
+			resolved = registry.Default()
+		} else {
+			resolved = registry.ResolveActive(raw)
+			if resolved == nil {
+				writeFail(w, r, core.CodeInvalidParam, "项目不存在或已停用", nil)
+				return
+			}
+		}
+		next.ServeHTTP(w, r.WithContext(project.WithContext(r.Context(), resolved)))
 	})
 }
 
@@ -157,6 +187,14 @@ func withAuth(store *data.Store, tokens *svc.JwtProvider, next http.Handler) htt
 		if err != nil {
 			writeError(w, r, err)
 			return
+		}
+		// 业务账号只能访问归属项目的数据；超级管理员可在任意启用项目间切换。
+		if principal.Role != core.RoleSuperAdmin {
+			if userProject := strings.TrimSpace(principal.ProjectCode); userProject != "" &&
+				userProject != project.Code(r.Context()) {
+				writeFail(w, r, core.CodeForbidden, "账号不属于当前项目，请切换到所属项目后登录", nil)
+				return
+			}
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxPrincipal, principal)))
 	})

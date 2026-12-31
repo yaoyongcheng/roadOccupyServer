@@ -4,15 +4,16 @@ package core
 // Jackson 配置了 default-property-inclusion=non_null，因此指针字段用 omitempty 表达「为 null 时不输出」。
 
 type UserVO struct {
-	ID        int64  `json:"id"`
-	Account   string `json:"account"`
-	Name      string `json:"name"`
-	Unit      string `json:"unit"`
-	UnitShort string `json:"unitShort"`
-	Phone     string `json:"phone"`
-	Title     string `json:"title"`
-	Role      string `json:"role"`
-	RoleLabel string `json:"roleLabel"`
+	ID          int64  `json:"id"`
+	ProjectCode string `json:"projectCode"`
+	Account     string `json:"account"`
+	Name        string `json:"name"`
+	Unit        string `json:"unit"`
+	UnitShort   string `json:"unitShort"`
+	Phone       string `json:"phone"`
+	Title       string `json:"title"`
+	Role        string `json:"role"`
+	RoleLabel   string `json:"roleLabel"`
 }
 
 type LoginVO struct {

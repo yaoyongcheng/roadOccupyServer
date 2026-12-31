@@ -48,7 +48,7 @@ func FindSiteMap(ctx context.Context, ex Ex, id int64) (*SiteMapRow, error) {
 	var updatedAt sql.NullTime
 	err := ex.QueryRowContext(ctx,
 		`select version, project_name, generator, map_updated_at, base_kind, base_view_box, base_content
-		 from site_map where id = ?`, id).
+		 from site_map where id = ? and project_code = ?`, id, projectCode(ctx)).
 		Scan(&version, &projectName, &generator, &updatedAt, &baseKind, &baseViewBox, &baseContent)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

@@ -1,6 +1,7 @@
 package svc
 
 import (
+	"math"
 	"regexp"
 	"strings"
 
@@ -86,6 +87,15 @@ type RoadDistrictSaveRequest struct {
 
 type DistrictRoadsUpdateRequest struct {
 	RoadIDs []string `json:"roadIds"`
+}
+
+// DistrictRoadSplitRequest 手动分段：在地图上点击路段的位置（地图坐标）把路段打断为两段。
+type DistrictRoadSplitRequest struct {
+	FeatureID string  `json:"featureId"`
+	X         float64 `json:"x"`
+	Y         float64 `json:"y"`
+	// Take 选择划入当前片区的半段：before=道路起点到点击处，after=点击处到道路终点（默认 after）
+	Take string `json:"take"`
 }
 
 type DistrictAccountsUpdateRequest struct {
@@ -470,6 +480,20 @@ func ValidateRoadDistrictSave(req *RoadDistrictSaveRequest) []FieldError {
 func ValidateDistrictRoadsUpdate(req *DistrictRoadsUpdateRequest) []FieldError {
 	errors := make([]FieldError, 0, 2)
 	validateDistrictRoadIDsField(&errors, req.RoadIDs)
+	return errors
+}
+
+func ValidateDistrictRoadSplit(req *DistrictRoadSplitRequest) []FieldError {
+	errors := make([]FieldError, 0, 3)
+	addNotBlank(&errors, "featureId", req.FeatureID, "请选择要分段的路段")
+	if math.IsNaN(req.X) || math.IsInf(req.X, 0) || math.IsNaN(req.Y) || math.IsInf(req.Y, 0) {
+		errors = append(errors, FieldError{Field: "x", Message: "分段位置坐标不合法"})
+	}
+	switch strings.ToLower(strings.TrimSpace(req.Take)) {
+	case "", "before", "after":
+	default:
+		errors = append(errors, FieldError{Field: "take", Message: "分段选择方式应为 before 或 after"})
+	}
 	return errors
 }
 

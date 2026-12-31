@@ -58,6 +58,7 @@ type SourcePoint struct {
 
 type LineShape struct {
 	ID    int64
+	Name  string
 	Width int
 	Color string
 	Pts   [][2]float64
@@ -140,6 +141,7 @@ func Project(raw *RawMap) (*Projection, error) {
 		color := jsonText(node, "line_color", "")
 		lines = append(lines, &LineShape{
 			ID:    jsonLong(node, "id"),
+			Name:  strings.TrimSpace(jsonText(node, "line_name", "")),
 			Width: jsonInt(node, "line_width", 3),
 			Color: hexOr(color, "#9AE59D"),
 			Pts:   pts,
@@ -263,6 +265,7 @@ func Project(raw *RawMap) (*Projection, error) {
 
 	sortNo := 1
 	lineGeoms := make([][][2]float64, 0, len(lines))
+	lineNames := make([]string, 0, len(lines))
 	for index, line := range lines {
 		length := lineLength(line.Pts)
 		if length < minRoadMeters {
@@ -297,6 +300,15 @@ func Project(raw *RawMap) (*Projection, error) {
 		sortNo++
 		result.Roads = append(result.Roads, road)
 		lineGeoms = append(lineGeoms, projected)
+		lineNames = append(lineNames, line.Name)
+	}
+
+	// 优先使用编辑器「路线」的名称（polylines.line_name，管理台地图编辑器里编辑的“名称”）；
+	// 编辑器没填名称的路线再走源系统路名注记点与建筑名兜底命名。
+	for i, name := range lineNames {
+		if name != "" {
+			result.Roads[i].Name = name
+		}
 	}
 
 	// 用源系统路名注记点给道路命名（多段同名路按从右到左、从上到下编号，详见 road_label_naming.go）。
@@ -307,7 +319,7 @@ func Project(raw *RawMap) (*Projection, error) {
 	}
 	names := AssignRoadNames(result.Roads, lineGeoms, labelPoints, labelMatchDegree*proj.scale*metersPerLat)
 	for i, name := range names {
-		if name != "" {
+		if name != "" && (i >= len(lineNames) || lineNames[i] == "") {
 			result.Roads[i].Name = name
 		}
 	}

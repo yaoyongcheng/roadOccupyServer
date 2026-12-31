@@ -1,0 +1,20 @@
+{
+  "defaultProject": "chuneng2",
+  "projects": [
+    {
+      "code": "chuneng2",
+      "name": "武汉楚能二期",
+      "mobileName": "武汉储能二期",
+      "default": true,
+      "enabled": true,
+      "mobile": {
+        "key": "chuneng2-mobile",
+        "enabled": true,
+        "entry": ""
+      },
+      "features": {
+        "disabledModules": []
+      }
+    }
+  ]
+}

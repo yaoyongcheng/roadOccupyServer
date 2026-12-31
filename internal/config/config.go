@@ -65,6 +65,9 @@ type Config struct {
 	Cors        Cors
 	Integration Integration
 	MapEditor   MapEditor
+
+	// ProjectConfigPath 多项目配置文件路径（项目标识、名称、默认归属与移动端关联关系）。
+	ProjectConfigPath string
 }
 
 func env(key, fallback string) string {
@@ -138,6 +141,7 @@ func Load() (*Config, error) {
 			Password:    env("MAP_EDITOR_PASSWORD", "Zj@2025#"),
 			EntryPath:   env("MAP_EDITOR_ENTRY_PATH", "/map-locator"),
 		},
+		ProjectConfigPath: env("PROJECT_CONFIG_PATH", "config/projects.json"),
 	}
 	if len([]byte(cfg.Jwt.Secret)) < 32 {
 		return nil, errors.New("app.jwt.secret 长度必须不少于 32 字节")

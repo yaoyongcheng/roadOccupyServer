@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -15,7 +16,7 @@ import (
 // （移动端申请页可自定义修改，随单保存）；单据缺失时再回退读取 sys_user 中
 // 同单位账号维护的别名（如管理员补录的外部单位尚无账号）。
 const applicationColumns = `a.id, a.code, a.owner_id, a.applicant_unit,
-	coalesce(nullif(a.unit_short, ''), (select su.unit_short from sys_user su where su.unit = a.applicant_unit and su.unit_short <> '' order by su.id limit 1), '') as unit_short,
+	coalesce(nullif(a.unit_short, ''), (select su.unit_short from sys_user su where su.unit = a.applicant_unit and su.project_code = a.project_code and su.unit_short <> '' order by su.id limit 1), '') as unit_short,
 	a.contact, a.phone,
 	a.reason, a.district_id, a.purpose, a.apply_date, a.apply_end_date, a.start_time, a.end_time, a.default_occupy, a.status, a.source,
 	a.remark, a.submitted_at,
@@ -74,9 +75,12 @@ func formatFilterTime(value time.Time) string {
 	return value.Format("2006-01-02 15:04:05")
 }
 
-func buildAppWhere(filter AppFilter) (string, []any) {
-	clauses := make([]string, 0, 7)
-	args := make([]any, 0, 16)
+func buildAppWhere(ctx context.Context, filter AppFilter) (string, []any) {
+	clauses := make([]string, 0, 8)
+	args := make([]any, 0, 17)
+	// 项目隔离：任何列表 / 统计都只查当前项目下的申请单。
+	clauses = append(clauses, "a.project_code = ?")
+	args = append(args, projectCode(ctx))
 	if filter.OwnerID != nil {
 		clauses = append(clauses, "a.owner_id = ?")
 		args = append(args, *filter.OwnerID)
@@ -162,9 +166,6 @@ func buildAppWhere(filter AppFilter) (string, []any) {
 				strings.Join(placeholders, ", ")+"))")
 		}
 		clauses = append(clauses, "("+strings.Join(ors, " or ")+")")
-	}
-	if len(clauses) == 0 {
-		return "", args
 	}
 	return " where " + strings.Join(clauses, " and "), args
 }
@@ -258,7 +259,7 @@ func scanApplication(row interface{ Scan(...any) error }) (*core.Application, er
 
 // ListApplications 对应 JPA Specification + PageRequest + Sort 的行为。
 func ListApplications(ctx context.Context, ex Ex, filter AppFilter) ([]*core.Application, int64, error) {
-	where, args := buildAppWhere(filter)
+	where, args := buildAppWhere(ctx, filter)
 	var total int64
 	countSQL := "select count(*) from occupy_application a" + where
 	if err := ex.QueryRowContext(ctx, countSQL, args...).Scan(&total); err != nil {
@@ -305,7 +306,7 @@ func ListApplications(ctx context.Context, ex Ex, filter AppFilter) ([]*core.App
 // FindAllApplications 不分页取全量，对应 Java 的 repository.findAll(spec)
 // （工作台统计待审批里的冲突数需要拉全量，不能按页截断）。
 func FindAllApplications(ctx context.Context, ex Ex, filter AppFilter) ([]*core.Application, error) {
-	where, args := buildAppWhere(filter)
+	where, args := buildAppWhere(ctx, filter)
 	query := "select " + applicationColumns + " from occupy_application a" + where + orderBy(filter.Sort)
 	rows, err := ex.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -343,7 +344,7 @@ func FindApplicationsByDateSpanAndStatuses(ctx context.Context, ex Ex, from, to 
 		return []*core.Application{}, nil
 	}
 	placeholders := make([]string, 0, len(statuses))
-	args := []any{string(to), string(from)}
+	args := []any{projectCode(ctx), string(to), string(from)}
 	for _, status := range statuses {
 		placeholders = append(placeholders, "?")
 		args = append(args, string(status))
@@ -352,7 +353,7 @@ func FindApplicationsByDateSpanAndStatuses(ctx context.Context, ex Ex, from, to 
 	// 不能写成 apply_date = 当天 or apply_end_date = 当天 —— 跨度超过两天时，
 	// 中间那几天两个字段都不等于当天，单据会整张漏出池子，冲突就判不出来。
 	query := "select " + applicationColumns +
-		" from occupy_application a where a.apply_date <= ? and coalesce(a.apply_end_date, a.apply_date) >= ? and a.status in (" +
+		" from occupy_application a where a.project_code = ? and a.apply_date <= ? and coalesce(a.apply_end_date, a.apply_date) >= ? and a.status in (" +
 		strings.Join(placeholders, ", ") + ")"
 	rows, err := ex.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -381,7 +382,7 @@ func FindApplicationsByDateAndStatus(ctx context.Context, ex Ex, date core.Date,
 }
 
 func FindApplicationByID(ctx context.Context, ex Ex, id int64) (*core.Application, error) {
-	row := ex.QueryRowContext(ctx, "select "+applicationColumns+" from occupy_application a where a.id = ?", id)
+	row := ex.QueryRowContext(ctx, "select "+applicationColumns+" from occupy_application a where a.id = ? and a.project_code = ?", id, projectCode(ctx))
 	app, err := scanApplication(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -400,12 +401,13 @@ func FindApplicationsByIDs(ctx context.Context, ex Ex, ids []int64) ([]*core.App
 		return []*core.Application{}, nil
 	}
 	placeholders := make([]string, 0, len(ids))
-	args := make([]any, 0, len(ids))
+	args := make([]any, 0, len(ids)+1)
+	args = append(args, projectCode(ctx))
 	for _, id := range ids {
 		placeholders = append(placeholders, "?")
 		args = append(args, id)
 	}
-	query := "select " + applicationColumns + " from occupy_application a where a.id in (" +
+	query := "select " + applicationColumns + " from occupy_application a where a.project_code = ? and a.id in (" +
 		strings.Join(placeholders, ", ") + ")"
 	rows, err := ex.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -433,13 +435,25 @@ func FindApplicationsByIDs(ctx context.Context, ex Ex, ids []int64) ([]*core.App
 //
 // 数据来源为 road_district_user（片区—账号绑定）→ road_district_road（片区道路范围）；
 // 未绑定任何片区或片区未配置道路时返回空集合（该账号在占道审批 / 申请列表中看不到单据）。
+// 跨片区道路已按片区边界打断为多段（每段只归属一个片区），这里同时带上分段所属原始
+// 道路的 feature_id：历史单据（占道区域为空）仍记录整条原始道路 id，需要按分段范围
+// 反查归属；新单据直接记录分段 id，两种口径都能命中。
 func AreaManagerRoadIDs(ctx context.Context, ex Ex, userID int64) ([]string, error) {
+	code := projectCode(ctx)
 	rows, err := ex.QueryContext(ctx,
 		`select distinct rdr.feature_id
 		 from road_district_user rdu
 		 join road_district_road rdr on rdr.district_id = rdu.district_id
-		 where rdu.user_id = ?
-		 order by rdr.feature_id`, userID)
+		 join road_district d on d.id = rdu.district_id
+		 where rdu.user_id = ? and d.project_code = ?
+		 union
+		 select distinct r.parent_feature_id
+		 from road_district_user rdu
+		 join road_district_road rdr on rdr.district_id = rdu.district_id
+		 join road_district d on d.id = rdu.district_id
+		 join road r on r.feature_id = rdr.feature_id and r.project_code = d.project_code
+		 where rdu.user_id = ? and d.project_code = ? and r.parent_feature_id is not null and r.parent_feature_id <> ''`,
+		userID, code, userID, code)
 	if err != nil {
 		return nil, err
 	}
@@ -450,16 +464,24 @@ func AreaManagerRoadIDs(ctx context.Context, ex Ex, userID int64) ([]string, err
 		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
+		if strings.TrimSpace(id) != "" {
+			ids = append(ids, id)
+		}
 	}
-	return ids, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Strings(ids)
+	return ids, nil
 }
 
 // AreaManagerDistrictIDs 片区经理绑定的片区 id（road_district_user）。
 // 单据带占道区域时，片区经理只能查看 / 审批区域在本列表内的单据。
 func AreaManagerDistrictIDs(ctx context.Context, ex Ex, userID int64) ([]int64, error) {
 	rows, err := ex.QueryContext(ctx,
-		`select distinct rdu.district_id from road_district_user rdu where rdu.user_id = ? order by rdu.district_id`, userID)
+		`select distinct rdu.district_id from road_district_user rdu
+		 join road_district d on d.id = rdu.district_id
+		 where rdu.user_id = ? and d.project_code = ? order by rdu.district_id`, userID, projectCode(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -477,7 +499,7 @@ func AreaManagerDistrictIDs(ctx context.Context, ex Ex, userID int64) ([]int64, 
 
 // CountApplications 按与 ListApplications 相同的 WHERE 条件统计总数。
 func CountApplications(ctx context.Context, ex Ex, filter AppFilter) (int64, error) {
-	where, args := buildAppWhere(filter)
+	where, args := buildAppWhere(ctx, filter)
 	var total int64
 	err := ex.QueryRowContext(ctx, "select count(*) from occupy_application a"+where, args...).Scan(&total)
 	return total, err
@@ -485,7 +507,7 @@ func CountApplications(ctx context.Context, ex Ex, filter AppFilter) (int64, err
 
 func CountApplicationsByStatus(ctx context.Context, ex Ex, status core.AppStatus) (int64, error) {
 	var total int64
-	err := ex.QueryRowContext(ctx, "select count(*) from occupy_application where status = ?", string(status)).Scan(&total)
+	err := ex.QueryRowContext(ctx, "select count(*) from occupy_application where project_code = ? and status = ?", projectCode(ctx), string(status)).Scan(&total)
 	return total, err
 }
 
@@ -493,16 +515,16 @@ func CountApplicationsByStatus(ctx context.Context, ex Ex, status core.AppStatus
 // 审批列表待审批档隐藏过期单后，Tab 文案里的待审批数量必须与列表口径一致。
 func CountActiveApplicationsByStatus(ctx context.Context, ex Ex, status core.AppStatus, now time.Time) (int64, error) {
 	var total int64
-	query := "select count(*) from occupy_application a where a.status = ? and " +
+	query := "select count(*) from occupy_application a where a.project_code = ? and a.status = ? and " +
 		applicationPeriodEndSQL() + " >= ?"
-	err := ex.QueryRowContext(ctx, query, string(status), formatFilterTime(now)).Scan(&total)
+	err := ex.QueryRowContext(ctx, query, projectCode(ctx), string(status), formatFilterTime(now)).Scan(&total)
 	return total, err
 }
 
 func CountApplicationsByDateAndStatus(ctx context.Context, ex Ex, date core.Date, status core.AppStatus) (int64, error) {
 	var total int64
-	err := ex.QueryRowContext(ctx, "select count(*) from occupy_application where apply_date = ? and status = ?",
-		string(date), string(status)).Scan(&total)
+	err := ex.QueryRowContext(ctx, "select count(*) from occupy_application where project_code = ? and apply_date = ? and status = ?",
+		projectCode(ctx), string(date), string(status)).Scan(&total)
 	return total, err
 }
 
@@ -649,8 +671,8 @@ func loadHistory(ctx context.Context, ex Ex, ids []any, placeholders string, byI
 // excludeID 排除当前正在修改的单据自身，避免把自身旧别名当作别人占用。
 func UnitAliasMap(ctx context.Context, ex Ex, excludeID int64) (map[string]string, error) {
 	rows, err := ex.QueryContext(ctx,
-		`select applicant_unit, unit_short from occupy_application where id <> ? and unit_short <> '' order by id`,
-		excludeID)
+		`select applicant_unit, unit_short from occupy_application where project_code = ? and id <> ? and unit_short <> '' order by id`,
+		projectCode(ctx), excludeID)
 	if err != nil {
 		return nil, err
 	}
@@ -675,13 +697,13 @@ func UnitAliasMap(ctx context.Context, ex Ex, excludeID int64) (map[string]strin
 
 func InsertApplication(ctx context.Context, ex Ex, app *core.Application) (int64, error) {
 	res, err := ex.ExecContext(ctx,
-		`insert into occupy_application (code, owner_id, applicant_unit, unit_short, contact, phone, reason, purpose, district_id,
+		`insert into occupy_application (project_code, code, owner_id, applicant_unit, unit_short, contact, phone, reason, purpose, district_id,
 			apply_date, apply_end_date, start_time, end_time, default_occupy, status, source, remark, submitted_at,
 			area_approver_id, area_approver_name, area_approver_dept, area_approved_at, area_opinion, area_action,
 			approver_id, approver_name, approver_dept, approved_at, approval_opinion, approval_action,
 			adjust_note, created_at, updated_at)
-		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		app.Code, app.OwnerID, app.ApplicantUnit, app.UnitShort, app.Contact, app.Phone, app.Reason, app.Purpose,
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		projectCode(ctx), app.Code, app.OwnerID, app.ApplicantUnit, app.UnitShort, app.Contact, app.Phone, app.Reason, app.Purpose,
 		nullableID(app.DistrictID),
 		string(app.ApplyDate), nullableDate(app.ApplyEndDate), app.StartTime, app.EndTime, string(app.DefaultOccupy),
 		string(app.Status), string(app.Source), nullableString(app.Remark), nullableStamp(app.SubmittedAt),
@@ -705,7 +727,7 @@ func UpdateApplication(ctx context.Context, ex Ex, app *core.Application) error 
 			area_opinion = ?, area_action = ?,
 			approver_id = ?, approver_name = ?, approver_dept = ?, approved_at = ?, approval_opinion = ?,
 			approval_action = ?, adjust_note = ?, updated_at = ?
-		 where id = ?`,
+		 where id = ? and project_code = ?`,
 		app.ApplicantUnit, app.UnitShort, app.Contact, app.Phone, app.Reason, app.Purpose, nullableID(app.DistrictID), string(app.ApplyDate),
 		nullableDate(app.ApplyEndDate), app.StartTime, app.EndTime, string(app.DefaultOccupy), string(app.Status),
 		string(app.Source), nullableString(app.Remark), nullableStamp(app.SubmittedAt),
@@ -713,7 +735,7 @@ func UpdateApplication(ctx context.Context, ex Ex, app *core.Application) error 
 		nullableStamp(app.AreaApprovedAt), nullableString(app.AreaOpinion), nullableAction(app.AreaAction),
 		nullableID(app.ApproverID), nullableString(app.ApproverName), nullableString(app.ApproverDept),
 		nullableStamp(app.ApprovedAt), nullableString(app.ApprovalOpinion), nullableAction(app.ApprovalAction),
-		nullableString(app.AdjustNote), stampValue(app.UpdatedAt), app.ID)
+		nullableString(app.AdjustNote), stampValue(app.UpdatedAt), app.ID, projectCode(ctx))
 	return err
 }
 
@@ -811,7 +833,7 @@ func InsertHistory(ctx context.Context, ex Ex, appID int64, entries []core.Appli
 }
 
 func DeleteApplication(ctx context.Context, ex Ex, id int64) error {
-	_, err := ex.ExecContext(ctx, `delete from occupy_application where id = ?`, id)
+	_, err := ex.ExecContext(ctx, `delete from occupy_application where id = ? and project_code = ?`, id, projectCode(ctx))
 	return err
 }
 

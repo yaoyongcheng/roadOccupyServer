@@ -491,8 +491,19 @@ func (s *ApplicationService) Conflicts(ctx context.Context, id int64, user *core
 	return hits, err
 }
 
+// scopedAppFilter 把片区经理的完整管辖范围（绑定区域 + 历史首段道路兜底）复制到
+// 新的查询条件里。汇总统计的每一查询都必须经过它：只带 RoadScopeIDs 会丢掉区域
+// 条件，仅绑定片区（未配置道路）的经理会退化成空集，数字恒为 0，与列表口径不一致。
+func scopedAppFilter(scope data.AppFilter) data.AppFilter {
+	return data.AppFilter{
+		HasRoadScope:     scope.HasRoadScope,
+		RoadScopeIDs:     scope.RoadScopeIDs,
+		DistrictScopeIDs: scope.DistrictScopeIDs,
+	}
+}
+
 // WorkbenchSummary 工作台指标：待审批、冲突申请、今日/明日已审批。
-// 片区经理的统计同样按管辖道路收口，保证「待审批（N）」与列表里的实际张数一致。
+// 片区经理的统计同样按管辖范围收口，保证「待审批（N）」与列表里的实际张数一致。
 func (s *ApplicationService) WorkbenchSummary(ctx context.Context, user *core.Principal) (core.WorkbenchSummaryVO, error) {
 	var vo core.WorkbenchSummaryVO
 	err := s.store.Read(ctx, func(ex data.Ex) error {
@@ -516,23 +527,18 @@ func (s *ApplicationService) WorkbenchSummary(ctx context.Context, user *core.Pr
 			}
 		}
 		now := time.Now()
-		pending, err := data.CountApplications(ctx, ex, data.AppFilter{
-			Statuses:              []core.AppStatus{pendingStatus},
-			ExcludeExpiredPending: true,
-			Now:                   now,
-			HasRoadScope:          scopeFilter.HasRoadScope,
-			RoadScopeIDs:          scopeFilter.RoadScopeIDs,
-		})
+		pendingFilter := scopedAppFilter(scopeFilter)
+		pendingFilter.Statuses = []core.AppStatus{pendingStatus}
+		pendingFilter.ExcludeExpiredPending = true
+		pendingFilter.Now = now
+		pending, err := data.CountApplications(ctx, ex, pendingFilter)
 		if err != nil {
 			return err
 		}
 		today := core.DateOf(now)
-		approvedFilter := data.AppFilter{
-			Statuses:     []core.AppStatus{core.StatusApproved},
-			ApplyDate:    &today,
-			HasRoadScope: scopeFilter.HasRoadScope,
-			RoadScopeIDs: scopeFilter.RoadScopeIDs,
-		}
+		approvedFilter := scopedAppFilter(scopeFilter)
+		approvedFilter.Statuses = []core.AppStatus{core.StatusApproved}
+		approvedFilter.ApplyDate = &today
 		approvedToday, err := data.CountApplications(ctx, ex, approvedFilter)
 		if err != nil {
 			return err
@@ -543,11 +549,8 @@ func (s *ApplicationService) WorkbenchSummary(ctx context.Context, user *core.Pr
 			return err
 		}
 
-		filter := data.AppFilter{
-			Statuses:     []core.AppStatus{core.StatusPending, core.StatusSitePending},
-			HasRoadScope: scopeFilter.HasRoadScope,
-			RoadScopeIDs: scopeFilter.RoadScopeIDs,
-		}
+		filter := scopedAppFilter(scopeFilter)
+		filter.Statuses = []core.AppStatus{core.StatusPending, core.StatusSitePending}
 		if !user.IsApprover() {
 			owner := user.ID
 			filter.OwnerID = &owner
@@ -1699,7 +1702,7 @@ func (s *ApplicationService) resolveUnitAlias(ctx context.Context, app *core.App
 		excludeID = app.ID
 	}
 	if app != nil && app.OwnerID > 0 {
-		owner, err := data.FindUserByID(ctx, db, app.OwnerID)
+		owner, err := data.FindUserByIDInProject(ctx, db, app.OwnerID)
 		if err != nil {
 			return "", err
 		}

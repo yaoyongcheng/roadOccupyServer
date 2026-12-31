@@ -58,7 +58,19 @@ func scanSnapshot(row interface{ Scan(...any) error }) (*SnapshotRow, error) {
 func CurrentSnapshot(ctx context.Context, ex Ex, systemCode string) (*SnapshotRow, error) {
 	row := ex.QueryRowContext(ctx,
 		`select `+snapshotColumns+` from map_snapshot
-		 where system_code = ? and is_current = true order by id desc limit 1`, systemCode)
+		 where project_code = ? and system_code = ? and is_current = true order by id desc limit 1`,
+		projectCode(ctx), systemCode)
+	snapshot, err := scanSnapshot(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return snapshot, err
+}
+
+// FindSnapshotByID 在当前请求项目内按主键查询快照，管理台查看历史版本预览图时用于校验归属。
+func FindSnapshotByID(ctx context.Context, ex Ex, id int64) (*SnapshotRow, error) {
+	row := ex.QueryRowContext(ctx,
+		`select `+snapshotColumns+` from map_snapshot where id = ? and project_code = ?`, id, projectCode(ctx))
 	snapshot, err := scanSnapshot(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -68,7 +80,8 @@ func CurrentSnapshot(ctx context.Context, ex Ex, systemCode string) (*SnapshotRo
 
 func SnapshotHistory(ctx context.Context, ex Ex, systemCode string) ([]*SnapshotRow, error) {
 	rows, err := ex.QueryContext(ctx,
-		`select `+snapshotColumns+` from map_snapshot where system_code = ? order by id desc limit 10`, systemCode)
+		`select `+snapshotColumns+` from map_snapshot where project_code = ? and system_code = ? order by id desc limit 10`,
+		projectCode(ctx), systemCode)
 	if err != nil {
 		return nil, err
 	}
@@ -86,17 +99,18 @@ func SnapshotHistory(ctx context.Context, ex Ex, systemCode string) ([]*Snapshot
 
 func ClearCurrentSnapshot(ctx context.Context, ex Ex, systemCode string) error {
 	_, err := ex.ExecContext(ctx,
-		`update map_snapshot set is_current = false where system_code = ? and is_current = true`, systemCode)
+		`update map_snapshot set is_current = false where project_code = ? and system_code = ? and is_current = true`,
+		projectCode(ctx), systemCode)
 	return err
 }
 
 func InsertSnapshot(ctx context.Context, ex Ex, snapshot *SnapshotRow) (int64, error) {
 	res, err := ex.ExecContext(ctx,
-		`insert into map_snapshot (system_code, project_id, version_id, version_name, version_desc,
+		`insert into map_snapshot (project_code, system_code, project_id, version_id, version_name, version_desc,
 			source_updated_at, fetched_at, view_w, view_h, base_svg, polygon_count, line_count, point_count,
 			road_count, is_current, created_at)
-		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		snapshot.SystemCode, snapshot.ProjectID, snapshot.VersionID, nullableString(snapshot.VersionName),
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		projectCode(ctx), snapshot.SystemCode, snapshot.ProjectID, snapshot.VersionID, nullableString(snapshot.VersionName),
 		nullableString(snapshot.VersionDesc), nullableStamp(snapshot.SourceUpdatedAt), snapshot.FetchedAt.Time,
 		snapshot.ViewW, snapshot.ViewH, snapshot.BaseSvg, snapshot.PolygonCount, snapshot.LineCount,
 		snapshot.PointCount, snapshot.RoadCount, snapshot.Current, snapshot.CreatedAt.Time)

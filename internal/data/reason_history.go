@@ -16,8 +16,8 @@ func ListReasonHistory(ctx context.Context, ex Ex, userID int64, limit int) ([]s
 		limit = ReasonHistoryLimit
 	}
 	rows, err := ex.QueryContext(ctx,
-		`select reason from user_reason_history where user_id = ? order by used_at desc, id desc limit ?`,
-		userID, limit)
+		`select reason from user_reason_history where project_code = ? and user_id = ? order by used_at desc, id desc limit ?`,
+		projectCode(ctx), userID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -45,23 +45,23 @@ func RecordReasonHistory(ctx context.Context, ex Ex, userID int64, reason string
 		reason = string([]rune(reason)[:500])
 	}
 	if _, err := ex.ExecContext(ctx,
-		`insert into user_reason_history (user_id, reason, used_at, created_at)
-		 values (?, ?, ?, ?)
+		`insert into user_reason_history (project_code, user_id, reason, used_at, created_at)
+		 values (?, ?, ?, ?, ?)
 		 on duplicate key update used_at = values(used_at)`,
-		userID, reason, now, now); err != nil {
+		projectCode(ctx), userID, reason, now, now); err != nil {
 		return err
 	}
 	_, err := ex.ExecContext(ctx,
 		`delete from user_reason_history
-		 where user_id = ?
+		 where project_code = ? and user_id = ?
 		   and id not in (
 		     select id from (
 		       select id from user_reason_history
-		       where user_id = ?
+		       where project_code = ? and user_id = ?
 		       order by used_at desc, id desc
 		       limit ?
 		     ) keep_rows
 		   )`,
-		userID, userID, ReasonHistoryLimit)
+		projectCode(ctx), userID, projectCode(ctx), userID, ReasonHistoryLimit)
 	return err
 }

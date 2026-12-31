@@ -12,6 +12,7 @@ import (
 	"roadoccupy.local/server/internal/config"
 	"roadoccupy.local/server/internal/core"
 	"roadoccupy.local/server/internal/data"
+	"roadoccupy.local/server/internal/project"
 )
 
 // MapSnapshotService 源系统地图资源的「拉一次、存库、以后读库」。
@@ -27,8 +28,8 @@ type MapSnapshotService struct {
 	store       *data.Store
 	roads       *RoadCatalog
 
-	mu    sync.Mutex
-	cache *DbSnapshot
+	mu     sync.Mutex
+	caches map[string]*DbSnapshot // 按项目标识隔离快照缓存
 }
 
 // DbSnapshot 库里快照的只读视图。
@@ -54,10 +55,13 @@ func (s *MapSnapshotService) SetRoads(roads *RoadCatalog) { s.roads = roads }
 
 // Current 当前快照；库里还没有同步过时返回 nil。
 func (s *MapSnapshotService) Current(ctx context.Context) *DbSnapshot {
+	code := project.Code(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cache != nil {
-		return s.cache
+	if s.caches != nil {
+		if cached := s.caches[code]; cached != nil {
+			return cached
+		}
 	}
 	row, err := s.currentRow(ctx)
 	if err != nil || row == nil {
@@ -68,15 +72,28 @@ func (s *MapSnapshotService) Current(ctx context.Context) *DbSnapshot {
 		log.Printf("读取地图快照失败 snapshot=%d：%v", row.ID, err)
 		return nil
 	}
-	s.cache = loaded
-	return s.cache
+	if s.caches == nil {
+		s.caches = make(map[string]*DbSnapshot)
+	}
+	s.caches[code] = loaded
+	return loaded
 }
 
 // Invalidate 清空内存缓存（同步完成后调用）。
 func (s *MapSnapshotService) Invalidate() {
 	s.mu.Lock()
-	s.cache = nil
+	s.caches = nil
 	s.mu.Unlock()
+}
+
+// RefreshDerivedRoads 手动分段等 road 表变化后刷新内存缓存（快照、源地图与道路目录），
+// 让下一次读取地图 / 道路时使用新的分段道路替换原始道路。
+func (s *MapSnapshotService) RefreshDerivedRoads(ctx context.Context) {
+	s.Invalidate()
+	s.sourceMap.Invalidate()
+	if s.roads != nil {
+		s.roads.Refresh(ctx)
+	}
 }
 
 func (s *MapSnapshotService) currentRow(ctx context.Context) (*data.SnapshotRow, error) {
@@ -92,6 +109,7 @@ func (s *MapSnapshotService) currentRow(ctx context.Context) (*data.SnapshotRow,
 func (s *MapSnapshotService) load(ctx context.Context, row *data.SnapshotRow) (*DbSnapshot, error) {
 	roads := make([]*core.Road, 0, 128)
 	parcels := make([]*Parcel, 0, 128)
+	derived := make([]*core.Road, 0)
 	err := s.store.Read(ctx, func(ex data.Ex) error {
 		roadFeatures, err := data.SnapshotFeatures(ctx, ex, row.ID, "ROAD")
 		if err != nil {
@@ -150,6 +168,13 @@ func (s *MapSnapshotService) load(ctx context.Context, row *data.SnapshotRow) (*
 			}
 			parcels = append(parcels, parcel)
 		}
+		// 跨片区道路已按片区边界打断为分段道路（road.parent_feature_id 非空），
+		// 读取时用分段替换原始道路：每段只归属一个片区，名称仍与原道路一致。
+		segments, err := data.DerivedRoads(ctx, ex)
+		if err != nil {
+			return err
+		}
+		derived = segments
 		return nil
 	})
 	if err != nil {
@@ -159,6 +184,30 @@ func (s *MapSnapshotService) load(ctx context.Context, row *data.SnapshotRow) (*
 	// 库里烘焙的路名可能还是旧版兜底名「场内道路 N」：读出面的坐标后按同一套
 	// 空间绑定规则重命名一次，不用重新从源系统同步也能生效（road_naming.go）。
 	BindFallbackRoadNames(roads, parcels, row.ViewW)
+
+	if len(derived) > 0 {
+		byParent := make(map[string][]*core.Road, len(derived))
+		for _, segment := range derived {
+			byParent[segment.ParentFeatureID] = append(byParent[segment.ParentFeatureID], segment)
+		}
+		expanded := make([]*core.Road, 0, len(roads)+len(derived))
+		for _, road := range roads {
+			segments := byParent[road.FeatureID]
+			if len(segments) == 0 {
+				expanded = append(expanded, road)
+				continue
+			}
+			for _, segment := range segments {
+				// 分段名称 / 所属区域始终跟随原始道路（名称保持同一个）
+				segment.Name = road.Name
+				if strings.TrimSpace(road.Area) != "" {
+					segment.Area = road.Area
+				}
+				expanded = append(expanded, segment)
+			}
+		}
+		roads = expanded
+	}
 
 	labels := LabelsOf(BuildingLabels(parcels, row.ViewW, row.ViewH))
 	if labels == nil {
@@ -175,7 +224,7 @@ func (s *MapSnapshotService) load(ctx context.Context, row *data.SnapshotRow) (*
 	site := &core.MapSiteVO{
 		Version:     version,
 		Generator:   "v6-db",
-		ProjectName: "武汉楚能二期项目",
+		ProjectName: projectSiteName(ctx),
 		UpdatedAt:   core.Stamp(row.FetchedAt.Time),
 		Base: &core.MapBaseVO{
 			Kind:    "svg",
@@ -240,10 +289,19 @@ func (s *MapSnapshotService) Picture(ctx context.Context) (*data.PictureRow, err
 	return s.pictureOf(ctx, row.ID)
 }
 
-// PictureFor 指定快照的预览截图；没有则 nil（管理台查看历史版本预览图）。
+// PictureFor 指定快照的预览截图；没有或不属于当前项目则 nil（管理台查看历史版本预览图）。
 func (s *MapSnapshotService) PictureFor(ctx context.Context, snapshotID int64) (*data.PictureRow, error) {
 	if snapshotID <= 0 {
 		return nil, nil
+	}
+	var row *data.SnapshotRow
+	err := s.store.Read(ctx, func(ex data.Ex) error {
+		loaded, err := data.FindSnapshotByID(ctx, ex, snapshotID)
+		row = loaded
+		return err
+	})
+	if err != nil || row == nil {
+		return nil, err
 	}
 	return s.pictureOf(ctx, snapshotID)
 }
@@ -388,6 +446,7 @@ func (s *MapSnapshotService) Sync(ctx context.Context, operator string) (*core.M
 		sortNo++
 	}
 
+	var districtSummary []string
 	err = s.store.Write(ctx, func(ex data.Ex) error {
 		if err := data.ClearCurrentSnapshot(ctx, ex, systemCode); err != nil {
 			return err
@@ -424,6 +483,13 @@ func (s *MapSnapshotService) Sync(ctx context.Context, operator string) (*core.M
 				return err
 			}
 		}
+		// 片区边界（之前画好的片区，区域范围不变）按最新地图道路重算道路范围：
+		// 旧地图的 feature_id 可能已不存在 / 新地图新增了道路，避免片区道路范围失效
+		summary, err := s.refreshDistrictRoads(ctx, ex, projection.Roads, row.ViewW, now)
+		if err != nil {
+			return err
+		}
+		districtSummary = summary
 		return nil
 	})
 	if err != nil {
@@ -439,6 +505,9 @@ func (s *MapSnapshotService) Sync(ctx context.Context, operator string) (*core.M
 		snapshotID, strValue(row.VersionName), projection.PolygonCount, projection.LineCount,
 		projection.PointCount, len(pictureBytes))
 	log.Printf("road 表已同步 %d 条源系统道路", len(projection.Roads))
+	if len(districtSummary) > 0 {
+		log.Printf("片区道路已按最新地图重算：%s", strings.Join(districtSummary, "、"))
+	}
 	return s.Status(ctx)
 }
 

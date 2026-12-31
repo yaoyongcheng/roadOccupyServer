@@ -299,10 +299,13 @@ type DistrictAccountVO struct {
 
 // RoadDistrictVO 道路片区（道路范围 + 绑定账号）。
 type RoadDistrictVO struct {
-	ID           int64               `json:"id"`
-	Name         string              `json:"name"`
-	Description  string              `json:"description"`
-	Color        string              `json:"color"`
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Color       string `json:"color"`
+	// RegionPoints 片区边界多边形（项目地图坐标）；用于地图更新后按最新道路重算道路范围，
+	// 为空表示普通手工片区（仅按勾选道路维护范围）。
+	RegionPoints [][2]float64        `json:"regionPoints,omitempty"`
 	RoadIDs      []string            `json:"roadIds"`
 	Roads        []DistrictRoadVO    `json:"roads"`
 	AccountIDs   []int64             `json:"accountIds"`
@@ -311,6 +314,30 @@ type RoadDistrictVO struct {
 	AccountCount int                 `json:"accountCount"`
 	CreatedAt    *Timestamp          `json:"createdAt,omitempty"`
 	UpdatedAt    *Timestamp          `json:"updatedAt,omitempty"`
+}
+
+// DistrictRoadSplitSegmentVO 手动分段后生成的其中一段道路（名称与原道路一致）。
+type DistrictRoadSplitSegmentVO struct {
+	FeatureID string  `json:"featureId"`
+	Name      string  `json:"name"`
+	LengthM   float64 `json:"lengthM"`
+	SegmentNo int     `json:"segmentNo"`
+}
+
+// DistrictRoadSplitVO 手动分段结果：原路段在点击位置被打断为两段。
+type DistrictRoadSplitVO struct {
+	ParentFeatureID string                       `json:"parentFeatureId"`
+	Name            string                       `json:"name"`
+	Segments        []DistrictRoadSplitSegmentVO `json:"segments"`
+	// TakenFeatureID 划入当前片区的分段 id；KeptFeatureID 留在原片区（原片区无归属时保持未归属）的分段 id
+	TakenFeatureID string `json:"takenFeatureId"`
+	KeptFeatureID  string `json:"keptFeatureId"`
+}
+
+// DistrictRoadSplitResultVO 手动分段接口返回：分段结果 + 当前片区最新道路范围。
+type DistrictRoadSplitResultVO struct {
+	District *RoadDistrictVO      `json:"district"`
+	Split    *DistrictRoadSplitVO `json:"split"`
 }
 
 /* ------------------------------- 图例管理 ------------------------------- */

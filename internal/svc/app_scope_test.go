@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"roadoccupy.local/server/internal/core"
+	"roadoccupy.local/server/internal/data"
 )
 
 // 列表归属策略：只对劳务分包人员收口到本人，项目管理人员暂不过滤。
@@ -200,5 +201,28 @@ func TestAreaManagerAllowsByDistrict(t *testing.T) {
 	}
 	if !detailInAreaScope(nil, []string{"L4461"}, nil, voA) {
 		t.Fatal("详情 VO 口径：历史无区域单据回退首段道路判断")
+	}
+}
+
+// 工作台汇总的范围条件必须整体复制：绑定片区（DistrictScopeIDs）、管辖道路
+// （RoadScopeIDs）与启用标记缺一不可，缺 DistrictScopeIDs 会让仅绑定片区的
+// 片区经理汇总退化成空集、待审批恒为 0，与列表返回的张数不一致。
+func TestScopedAppFilterKeepsDistrictScope(t *testing.T) {
+	scope := data.AppFilter{
+		HasRoadScope:     true,
+		RoadScopeIDs:     []string{"L4461"},
+		DistrictScopeIDs: []int64{1, 2},
+	}
+	got := scopedAppFilter(scope)
+	if !got.HasRoadScope || len(got.RoadScopeIDs) != 1 || got.RoadScopeIDs[0] != "L4461" {
+		t.Fatalf("道路范围未复制：%+v", got)
+	}
+	if len(got.DistrictScopeIDs) != 2 || got.DistrictScopeIDs[0] != 1 || got.DistrictScopeIDs[1] != 2 {
+		t.Fatalf("片区范围未复制：%+v", got)
+	}
+
+	onlyDistrict := scopedAppFilter(data.AppFilter{HasRoadScope: true, DistrictScopeIDs: []int64{3}})
+	if len(onlyDistrict.RoadScopeIDs) != 0 || len(onlyDistrict.DistrictScopeIDs) != 1 {
+		t.Fatalf("仅绑定片区的范围复制不正确：%+v", onlyDistrict)
 	}
 }

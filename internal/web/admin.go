@@ -455,6 +455,25 @@ func (a *App) adminUpdateDistrictRoads(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (a *App) adminSplitDistrictRoad(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var req svc.DistrictRoadSplitRequest
+	if err := decodeBody(r, &req, false); err != nil {
+		badRequest(w, r)
+		return
+	}
+	if fieldErrors := svc.ValidateDistrictRoadSplit(&req); len(fieldErrors) > 0 {
+		validationFailed(w, r, fieldErrors)
+		return
+	}
+	handle(w, r, func() (any, error) {
+		return a.Admin.SplitDistrictRoad(r.Context(), id, &req)
+	})
+}
+
 func (a *App) adminUpdateDistrictAccounts(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(w, r)
 	if !ok {

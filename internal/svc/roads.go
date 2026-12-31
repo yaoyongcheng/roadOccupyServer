@@ -7,6 +7,7 @@ import (
 
 	"roadoccupy.local/server/internal/core"
 	"roadoccupy.local/server/internal/data"
+	"roadoccupy.local/server/internal/project"
 )
 
 // roadSet 有序道路集合：Java 侧用 LinkedHashMap，遍历顺序即 sort_no 顺序，
@@ -28,20 +29,21 @@ func newRoadSet(roads []*core.Road) *roadSet {
 //
 // 优先级与 Java 侧 RoadCatalog 一致：库里的地图快照 → 源系统实时拉取 → 本地 road 表（设计稿）。
 // 旧表只作为「名称字典」兜底，保证历史单据的路段名仍能显示。
+// 多项目下缓存按项目标识隔离，避免切换项目后读到其它项目的道路集合。
 type RoadCatalog struct {
 	store     *data.Store
 	sourceMap *SourceMapService
 	snapshots *MapSnapshotService
 
 	mu      sync.Mutex
-	current *roadSet
+	current map[string]*roadSet
 
-	legacyMu     sync.Mutex
-	legacy       *roadSet
-	legacyLoaded bool
+	legacyMu sync.Mutex
+	legacy   map[string]*roadSet
+	loaded   map[string]bool
 
-	storedKeys string
-	stored     *roadSet
+	storedByProject map[string]*roadSet
+	storedKeys      map[string]string
 
 	sourceVer uint64
 	sourceSet *roadSet
@@ -84,15 +86,25 @@ func (c *RoadCatalog) Find(ctx context.Context, featureID string) (*core.Road, e
 }
 
 // IDsByName 按名称模糊匹配道路 id，供列表关键字搜索使用。
+// 跨片区道路打断后的分段名称与原道路一致，搜索时同时带上原始道路 id，
+// 这样记录在原始道路 id 上的历史单据也能被搜到。
 func (c *RoadCatalog) IDsByName(ctx context.Context, keyword string) ([]string, error) {
 	ids := make([]string, 0)
+	seen := make(map[string]bool)
 	needle := strings.ToLower(strings.TrimSpace(keyword))
 	if needle == "" {
 		return ids, nil
 	}
 	for _, road := range c.load(ctx).list {
-		if strings.Contains(strings.ToLower(road.Name), needle) {
-			ids = append(ids, road.FeatureID)
+		if !strings.Contains(strings.ToLower(road.Name), needle) {
+			continue
+		}
+		for _, candidate := range []string{road.FeatureID, road.ParentFeatureID} {
+			if candidate == "" || seen[candidate] {
+				continue
+			}
+			seen[candidate] = true
+			ids = append(ids, candidate)
 		}
 	}
 	return ids, nil
@@ -102,33 +114,38 @@ func (c *RoadCatalog) IDsByName(ctx context.Context, keyword string) ([]string, 
 func (c *RoadCatalog) Refresh(ctx context.Context) {
 	c.mu.Lock()
 	c.current = nil
-	c.stored = nil
-	c.storedKeys = ""
+	c.storedByProject = nil
+	c.storedKeys = nil
 	c.sourceSet = nil
 	c.sourceVer = 0
 	c.mu.Unlock()
 
 	c.legacyMu.Lock()
 	c.legacy = nil
-	c.legacyLoaded = false
+	c.loaded = nil
 	c.legacyMu.Unlock()
 
 	_ = c.load(ctx)
 }
 
 func (c *RoadCatalog) legacyCache(ctx context.Context) (*roadSet, error) {
+	code := project.Code(ctx)
 	c.legacyMu.Lock()
 	defer c.legacyMu.Unlock()
-	if c.legacyLoaded {
-		return c.legacy, nil
+	if c.loaded != nil && c.loaded[code] && c.legacy[code] != nil {
+		return c.legacy[code], nil
 	}
 	roads, err := c.readRoadTable(ctx)
 	if err != nil {
 		return nil, err
 	}
-	c.legacy = newRoadSet(roads)
-	c.legacyLoaded = true
-	return c.legacy, nil
+	if c.legacy == nil {
+		c.legacy = make(map[string]*roadSet)
+		c.loaded = make(map[string]bool)
+	}
+	c.legacy[code] = newRoadSet(roads)
+	c.loaded[code] = true
+	return c.legacy[code], nil
 }
 
 func (c *RoadCatalog) readRoadTable(ctx context.Context) ([]*core.Road, error) {
@@ -143,18 +160,25 @@ func (c *RoadCatalog) readRoadTable(ctx context.Context) ([]*core.Road, error) {
 
 // load 返回当前生效的道路集合（带缓存，对应 Java 的 cache() 优先级）。
 func (c *RoadCatalog) load(ctx context.Context) *roadSet {
+	code := project.Code(ctx)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.current != nil {
-		return c.current
+		if cached := c.current[code]; cached != nil {
+			return cached
+		}
 	}
 
 	if stored := c.snapshots.Current(ctx); stored != nil {
-		if c.stored == nil || c.storedKeys != stored.CacheKey {
-			c.stored = newRoadSet(stored.Roads)
-			c.storedKeys = stored.CacheKey
+		if c.storedByProject == nil {
+			c.storedByProject = make(map[string]*roadSet)
+			c.storedKeys = make(map[string]string)
 		}
-		return c.stored
+		if c.storedByProject[code] == nil || c.storedKeys[code] != stored.CacheKey {
+			c.storedByProject[code] = newRoadSet(stored.Roads)
+			c.storedKeys[code] = stored.CacheKey
+		}
+		return c.storedByProject[code]
 	}
 
 	if snapshot := c.sourceMap.Snapshot(ctx); snapshot != nil {
@@ -166,10 +190,14 @@ func (c *RoadCatalog) load(ctx context.Context) *roadSet {
 	}
 
 	c.legacyMu.Lock()
-	if c.legacyLoaded && c.legacy != nil {
-		c.current = c.legacy
+	if c.loaded != nil && c.loaded[code] && c.legacy[code] != nil {
+		set := c.legacy[code]
 		c.legacyMu.Unlock()
-		return c.current
+		if c.current == nil {
+			c.current = make(map[string]*roadSet)
+		}
+		c.current[code] = set
+		return set
 	}
 	c.legacyMu.Unlock()
 
@@ -177,13 +205,24 @@ func (c *RoadCatalog) load(ctx context.Context) *roadSet {
 	roads, err := c.readRoadTable(ctx)
 	if err != nil {
 		empty := newRoadSet(make([]*core.Road, 0))
-		c.current = empty
+		if c.current == nil {
+			c.current = make(map[string]*roadSet)
+		}
+		c.current[code] = empty
 		return empty
 	}
 	c.legacyMu.Lock()
-	c.legacy = newRoadSet(roads)
-	c.legacyLoaded = true
+	if c.legacy == nil {
+		c.legacy = make(map[string]*roadSet)
+		c.loaded = make(map[string]bool)
+	}
+	c.legacy[code] = newRoadSet(roads)
+	c.loaded[code] = true
+	set := c.legacy[code]
 	c.legacyMu.Unlock()
-	c.current = c.legacy
-	return c.current
+	if c.current == nil {
+		c.current = make(map[string]*roadSet)
+	}
+	c.current[code] = set
+	return set
 }

@@ -7,6 +7,7 @@ import (
 
 	"roadoccupy.local/server/internal/core"
 	"roadoccupy.local/server/internal/data"
+	"roadoccupy.local/server/internal/project"
 )
 
 // AuthService 登录、刷新令牌轮换、登出。
@@ -29,14 +30,49 @@ func (s *AuthService) Login(ctx context.Context, req *LoginRequest) (*core.Login
 		return nil, core.Invalid("请求参数格式不正确")
 	}
 
+	// 目标项目：请求体 projectCode 优先（校验存在且启用），未传时取当前请求上下文项目（缺省默认项目）。
+	target := project.Effective(ctx)
+	if rawProject := strings.TrimSpace(req.ProjectCode); rawProject != "" {
+		resolved := project.Current().ResolveActive(rawProject)
+		if resolved == nil {
+			return nil, core.Invalid("项目不存在或已停用")
+		}
+		target = resolved
+	}
+	ctx = project.WithContext(ctx, target)
+
 	var vo *core.LoginVO
 	err := s.store.Write(ctx, func(ex data.Ex) error {
-		user, err := data.FindUserByAccount(ctx, ex, account)
+		// 账号在项目内唯一：先在目标项目查找；找不到再看是否属于其它项目。
+		user, err := data.FindUserByAccountInProject(ctx, ex, target.Code, account)
 		if err != nil {
 			return err
 		}
+		projectMismatch := false
 		if user == nil {
-			return core.NewError(core.CodeBadCredentials)
+			fallback, err := data.FindUserByAccountGlobal(ctx, ex, account)
+			if err != nil {
+				return err
+			}
+			if fallback == nil {
+				return core.NewError(core.CodeBadCredentials)
+			}
+			if fallback.Role == core.RoleSuperAdmin {
+				// 超级管理员可在任意启用项目的管理台登录。
+				user = fallback
+			} else {
+				// 仍先校验密码与停用状态，再提示切换项目，避免被用来探测账号是否存在。
+				if !VerifyPassword(fallback.PasswordHash, req.Password) {
+					return core.NewError(core.CodeBadCredentials)
+				}
+				if !fallback.Enabled {
+					return core.Forbidden("账号已停用，请联系场保部")
+				}
+				projectMismatch = true
+			}
+		}
+		if projectMismatch {
+			return core.Forbidden("账号不属于当前项目，请切换到所属项目后登录")
 		}
 		if !user.Enabled {
 			return core.Forbidden("账号已停用，请联系场保部")
@@ -181,14 +217,15 @@ func (s *AuthService) issueTokens(ctx context.Context, ex data.Ex, user *core.Us
 // PrincipalOf 用户实体 -> 登录上下文（角色为库中原值）。
 func PrincipalOf(user *core.User) *core.Principal {
 	return &core.Principal{
-		ID:        user.ID,
-		Account:   user.Account,
-		Name:      user.Name,
-		Unit:      user.Unit,
-		UnitShort: user.UnitShort,
-		Phone:     user.Phone,
-		Title:     user.Title,
-		Role:      user.Role,
+		ID:          user.ID,
+		ProjectCode: user.ProjectCode,
+		Account:     user.Account,
+		Name:        user.Name,
+		Unit:        user.Unit,
+		UnitShort:   user.UnitShort,
+		Phone:       user.Phone,
+		Title:       user.Title,
+		Role:        user.Role,
 	}
 }
 
@@ -215,14 +252,15 @@ func userVOWithEffectiveRole(ctx context.Context, ex data.Ex, user *core.User) (
 // ToUserVO 用户实体 -> 出参。
 func ToUserVO(user *core.User) core.UserVO {
 	return core.UserVO{
-		ID:        user.ID,
-		Account:   user.Account,
-		Name:      user.Name,
-		Unit:      user.Unit,
-		UnitShort: user.UnitShort,
-		Phone:     user.Phone,
-		Title:     user.Title,
-		Role:      string(user.Role),
-		RoleLabel: user.Role.Label(),
+		ID:          user.ID,
+		ProjectCode: user.ProjectCode,
+		Account:     user.Account,
+		Name:        user.Name,
+		Unit:        user.Unit,
+		UnitShort:   user.UnitShort,
+		Phone:       user.Phone,
+		Title:       user.Title,
+		Role:        string(user.Role),
+		RoleLabel:   user.Role.Label(),
 	}
 }

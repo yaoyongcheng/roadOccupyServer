@@ -11,6 +11,7 @@ import (
 	"roadoccupy.local/server/internal/config"
 	"roadoccupy.local/server/internal/core"
 	"roadoccupy.local/server/internal/data"
+	"roadoccupy.local/server/internal/project"
 	"roadoccupy.local/server/internal/svc"
 )
 
@@ -45,6 +46,9 @@ func (a *App) Handler() http.Handler {
 	/* ------------------------------- 健康检查 ------------------------------- */
 	mux.HandleFunc("GET /api/health", a.health)
 	mux.HandleFunc("GET /api/ready", a.ready)
+
+	/* ------------------------------- 项目配置 ------------------------------- */
+	mux.HandleFunc("GET /api/projects", a.projects)
 
 	/* --------------------------- 运维 / 接口文档 --------------------------- */
 	mux.HandleFunc("GET /actuator/health", a.actuatorHealth)
@@ -170,6 +174,8 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/admin/districts/{id}", requireRole(core.RoleSuperAdmin, a.adminDeleteDistrict))
 	mux.HandleFunc("PUT /api/admin/districts/{id}/roads",
 		requireRole(core.RoleSuperAdmin, a.adminUpdateDistrictRoads))
+	mux.HandleFunc("POST /api/admin/districts/{id}/roads/split",
+		requireRole(core.RoleSuperAdmin, a.adminSplitDistrictRoad))
 	mux.HandleFunc("PUT /api/admin/districts/{id}/accounts",
 		requireRole(core.RoleSuperAdmin, a.adminUpdateDistrictAccounts))
 	mux.HandleFunc("POST /api/admin/districts/{id}/accounts",
@@ -190,10 +196,17 @@ func (a *App) Handler() http.Handler {
 	// 未匹配到的路径统一 404，避免暴露内部结构
 	mux.HandleFunc("/", notFound)
 
-	handler := withAuth(a.Store, a.Tokens, mux)
+	handler := withProject(withAuth(a.Store, a.Tokens, mux))
 	handler = withCORS(a.Cfg, handler)
 	handler = withTrace(handler)
 	return withRecover(handler)
+}
+
+/* ------------------------------- 项目配置 ------------------------------- */
+
+// projects 返回启用中的项目清单（管理台与移动端据此展示名称、默认归属与功能入口）。
+func (a *App) projects(w http.ResponseWriter, r *http.Request) {
+	writeOK(w, r, project.Current().PublicList())
 }
 
 /* --------------------------------- 认证 --------------------------------- */

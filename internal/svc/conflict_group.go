@@ -67,14 +67,14 @@ func (s *ConflictGroupService) toVOs(ctx context.Context, groups []core.Conflict
 			roadName = road.Name
 		}
 		list = append(list, core.ConflictGroupVO{
-			Key:          group.GroupKey(),
-			Date:         group.Date,
-			FeatureID:    group.FeatureID,
-			RoadName:     roadName,
-			Severity:     severity,
+			Key:           group.GroupKey(),
+			Date:          group.Date,
+			FeatureID:     group.FeatureID,
+			RoadName:      roadName,
+			Severity:      severity,
 			SeverityLabel: group.Severity.Label(),
-			OverlapText:  group.OverlapText(),
-			Applications: apps,
+			OverlapText:   group.OverlapText(),
+			Applications:  apps,
 		})
 	}
 	return list, nil

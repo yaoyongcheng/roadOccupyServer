@@ -46,9 +46,11 @@ func scanMapLegend(scanner interface{ Scan(...any) error }) (*core.MapLegendVO, 
 	return &legend, nil
 }
 
-func buildMapLegendWhere(filter MapLegendFilter) (string, []any) {
-	clauses := make([]string, 0, 4)
-	args := make([]any, 0, 8)
+func buildMapLegendWhere(ctx context.Context, filter MapLegendFilter) (string, []any) {
+	clauses := make([]string, 0, 5)
+	args := make([]any, 0, 9)
+	clauses = append(clauses, "project_code = ?")
+	args = append(args, projectCode(ctx))
 	if keyword := strings.ToLower(strings.TrimSpace(filter.Keyword)); keyword != "" {
 		like := "%" + keyword + "%"
 		clauses = append(clauses,
@@ -67,15 +69,12 @@ func buildMapLegendWhere(filter MapLegendFilter) (string, []any) {
 		clauses = append(clauses, "enabled = ?")
 		args = append(args, *filter.Enabled)
 	}
-	if len(clauses) == 0 {
-		return "", args
-	}
 	return " where " + strings.Join(clauses, " and "), args
 }
 
 // ListMapLegends 分页查询图例（车辆图例在前、道路图例在后，同类型按 sort_no 正序）。
 func ListMapLegends(ctx context.Context, ex Ex, filter MapLegendFilter) ([]*core.MapLegendVO, int64, error) {
-	where, args := buildMapLegendWhere(filter)
+	where, args := buildMapLegendWhere(ctx, filter)
 	var total int64
 	if err := ex.QueryRowContext(ctx, `select count(*) from map_legend`+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
@@ -104,7 +103,7 @@ func ListMapLegends(ctx context.Context, ex Ex, filter MapLegendFilter) ([]*core
 // ListEnabledMapLegends 查询全部启用中的图例（移动端 /api/meta 使用）。
 func ListEnabledMapLegends(ctx context.Context, ex Ex) ([]core.MapLegendVO, error) {
 	rows, err := ex.QueryContext(ctx,
-		`select `+mapLegendColumns+` from map_legend where enabled = true`+mapLegendOrder)
+		`select `+mapLegendColumns+` from map_legend where project_code = ? and enabled = true`+mapLegendOrder, projectCode(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +130,7 @@ type MapLegendDistinctValues struct {
 // ListMapLegendDistinctValues 汇总全部图例（含停用）已使用过的车辆类型、形状与颜色。
 func ListMapLegendDistinctValues(ctx context.Context, ex Ex) (*MapLegendDistinctValues, error) {
 	rows, err := ex.QueryContext(ctx,
-		`select legend_type, coalesce(vehicle_type, ''), shape, color from map_legend`+mapLegendOrder)
+		`select legend_type, coalesce(vehicle_type, ''), shape, color from map_legend where project_code = ?`+mapLegendOrder, projectCode(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +170,7 @@ func ListMapLegendDistinctValues(ctx context.Context, ex Ex) (*MapLegendDistinct
 // FindMapLegendByID 按 id 查询图例，不存在返回 nil。
 func FindMapLegendByID(ctx context.Context, ex Ex, id int64) (*core.MapLegendVO, error) {
 	legend, err := scanMapLegend(ex.QueryRowContext(ctx,
-		`select `+mapLegendColumns+` from map_legend where id = ?`, id))
+		`select `+mapLegendColumns+` from map_legend where id = ? and project_code = ?`, id, projectCode(ctx)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -186,8 +185,8 @@ func MapLegendNameExists(ctx context.Context, ex Ex, legendType, name string, ex
 	var count int
 	err := ex.QueryRowContext(ctx,
 		`select count(*) from map_legend
-		 where legend_type = ? and lower(name) = lower(?) and id <> ?`,
-		legendType, strings.TrimSpace(name), excludeID).Scan(&count)
+		 where project_code = ? and legend_type = ? and lower(name) = lower(?) and id <> ?`,
+		projectCode(ctx), legendType, strings.TrimSpace(name), excludeID).Scan(&count)
 	return count > 0, err
 }
 
@@ -200,13 +199,13 @@ func MapLegendBindingConflict(ctx context.Context, ex Ex, legendType, vehicleTyp
 	if legendType == core.LegendTypeVehicle {
 		row = ex.QueryRowContext(ctx,
 			`select `+mapLegendColumns+` from map_legend
-			 where legend_type = 'VEHICLE' and enabled = true and vehicle_type = ? and id <> ?
-			 order by sort_no asc, id asc limit 1`, vehicleType, excludeID)
+			 where project_code = ? and legend_type = 'VEHICLE' and enabled = true and vehicle_type = ? and id <> ?
+			 order by sort_no asc, id asc limit 1`, projectCode(ctx), vehicleType, excludeID)
 	} else {
 		row = ex.QueryRowContext(ctx,
 			`select `+mapLegendColumns+` from map_legend
-			 where legend_type = 'ROAD' and enabled = true and road_tone = ? and id <> ?
-			 order by sort_no asc, id asc limit 1`, roadTone, excludeID)
+			 where project_code = ? and legend_type = 'ROAD' and enabled = true and road_tone = ? and id <> ?
+			 order by sort_no asc, id asc limit 1`, projectCode(ctx), roadTone, excludeID)
 	}
 	legend, err := scanMapLegend(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -222,7 +221,7 @@ func MapLegendBindingConflict(ctx context.Context, ex Ex, legendType, vehicleTyp
 func NextMapLegendSortNo(ctx context.Context, ex Ex, legendType string) (int, error) {
 	var maxSort sql.NullInt64
 	if err := ex.QueryRowContext(ctx,
-		`select max(sort_no) from map_legend where legend_type = ?`, legendType).Scan(&maxSort); err != nil {
+		`select max(sort_no) from map_legend where project_code = ? and legend_type = ?`, projectCode(ctx), legendType).Scan(&maxSort); err != nil {
 		return 0, err
 	}
 	if !maxSort.Valid {
@@ -242,9 +241,9 @@ func nullableLegendString(value string) any {
 func InsertMapLegend(ctx context.Context, ex Ex, legend *core.MapLegendVO, now time.Time) (int64, error) {
 	res, err := ex.ExecContext(ctx,
 		`insert into map_legend
-		 (legend_type, name, color, shape, vehicle_type, road_tone, description, sort_no, enabled, created_at, updated_at)
-		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		legend.LegendType, legend.Name, legend.Color, legend.Shape,
+		 (project_code, legend_type, name, color, shape, vehicle_type, road_tone, description, sort_no, enabled, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		projectCode(ctx), legend.LegendType, legend.Name, legend.Color, legend.Shape,
 		nullableLegendString(legend.VehicleType), nullableLegendString(legend.RoadTone),
 		legend.Description, legend.SortNo, legend.Enabled, now, now)
 	if err != nil {
@@ -258,21 +257,21 @@ func UpdateMapLegend(ctx context.Context, ex Ex, legend *core.MapLegendVO, now t
 		`update map_legend
 		 set legend_type = ?, name = ?, color = ?, shape = ?, vehicle_type = ?, road_tone = ?,
 		     description = ?, updated_at = ?
-		 where id = ?`,
+		 where id = ? and project_code = ?`,
 		legend.LegendType, legend.Name, legend.Color, legend.Shape,
 		nullableLegendString(legend.VehicleType), nullableLegendString(legend.RoadTone),
-		legend.Description, now, legend.ID)
+		legend.Description, now, legend.ID, projectCode(ctx))
 	return err
 }
 
 func UpdateMapLegendEnabled(ctx context.Context, ex Ex, id int64, enabled bool, now time.Time) error {
 	_, err := ex.ExecContext(ctx,
-		`update map_legend set enabled = ?, updated_at = ? where id = ?`, enabled, now, id)
+		`update map_legend set enabled = ?, updated_at = ? where id = ? and project_code = ?`, enabled, now, id, projectCode(ctx))
 	return err
 }
 
 func DeleteMapLegend(ctx context.Context, ex Ex, id int64) error {
-	_, err := ex.ExecContext(ctx, `delete from map_legend where id = ?`, id)
+	_, err := ex.ExecContext(ctx, `delete from map_legend where id = ? and project_code = ?`, id, projectCode(ctx))
 	return err
 }
 
@@ -281,7 +280,8 @@ func DeleteMapLegend(ctx context.Context, ex Ex, id int64) error {
 func VehicleTypeUsed(ctx context.Context, ex Ex, vehicleType string) (bool, error) {
 	var one int
 	err := ex.QueryRowContext(ctx,
-		`select 1 from occupy_vehicle where vehicle_type = ? limit 1`, vehicleType).Scan(&one)
+		`select 1 from occupy_vehicle v join occupy_application a on a.id = v.application_id
+		 where a.project_code = ? and v.vehicle_type = ? limit 1`, projectCode(ctx), vehicleType).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

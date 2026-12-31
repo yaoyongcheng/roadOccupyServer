@@ -131,6 +131,8 @@ type LoginRequest struct {
 	Account  string `json:"account"`
 	Password string `json:"password"`
 	Role     string `json:"role"`
+	// ProjectCode 登录所属项目（移动端默认项目可不传；传项目标识、移动端关联 key 或项目名称均可）。
+	ProjectCode string `json:"projectCode"`
 }
 
 type RefreshTokenRequest struct {

@@ -22,9 +22,11 @@ type AdminAccountFilter struct {
 	Size     int
 }
 
-func adminAccountWhere(filter AdminAccountFilter) (string, []any) {
-	clauses := make([]string, 0, 4)
-	args := make([]any, 0, 9)
+func adminAccountWhere(ctx context.Context, filter AdminAccountFilter) (string, []any) {
+	clauses := make([]string, 0, 5)
+	args := make([]any, 0, 10)
+	clauses = append(clauses, "sys_user.project_code = ?")
+	args = append(args, projectCode(ctx))
 	if keyword := strings.ToLower(strings.TrimSpace(filter.Keyword)); keyword != "" {
 		like := "%" + keyword + "%"
 		clauses = append(clauses,
@@ -46,15 +48,12 @@ func adminAccountWhere(filter AdminAccountFilter) (string, []any) {
 		clauses = append(clauses, "enabled = ?")
 		args = append(args, *filter.Enabled)
 	}
-	if len(clauses) == 0 {
-		return "", args
-	}
 	return " where " + strings.Join(clauses, " and "), args
 }
 
 // ListAdminAccounts 分页查询账号，按 id 倒序（新账号在前）。
 func ListAdminAccounts(ctx context.Context, ex Ex, filter AdminAccountFilter) ([]*core.User, int64, error) {
-	where, args := adminAccountWhere(filter)
+	where, args := adminAccountWhere(ctx, filter)
 	var total int64
 	if err := ex.QueryRowContext(ctx, `select count(*) from sys_user`+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
@@ -82,7 +81,7 @@ func ListAdminAccounts(ctx context.Context, ex Ex, filter AdminAccountFilter) ([
 
 // ListAllAdminAccounts 不分页查询账号（账号授权列表用），按 id 正序。
 func ListAllAdminAccounts(ctx context.Context, ex Ex, keyword string) ([]*core.User, error) {
-	where, args := adminAccountWhere(AdminAccountFilter{Keyword: keyword})
+	where, args := adminAccountWhere(ctx, AdminAccountFilter{Keyword: keyword})
 	rows, err := ex.QueryContext(ctx, `select `+userColumns+` from sys_user`+where+` order by id asc`, args...)
 	if err != nil {
 		return nil, err
@@ -100,10 +99,14 @@ func ListAllAdminAccounts(ctx context.Context, ex Ex, keyword string) ([]*core.U
 }
 
 func InsertUser(ctx context.Context, ex Ex, user *core.User) (int64, error) {
+	userProject := strings.TrimSpace(user.ProjectCode)
+	if userProject == "" {
+		userProject = projectCode(ctx)
+	}
 	res, err := ex.ExecContext(ctx,
-		`insert into sys_user (account, password_hash, name, unit, unit_short, phone, title, role, enabled,
-			created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		user.Account, user.PasswordHash, user.Name, user.Unit, user.UnitShort, user.Phone, user.Title,
+		`insert into sys_user (project_code, account, password_hash, name, unit, unit_short, phone, title, role, enabled,
+			created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		userProject, user.Account, user.PasswordHash, user.Name, user.Unit, user.UnitShort, user.Phone, user.Title,
 		string(user.Role), user.Enabled, user.CreatedAt, user.UpdatedAt)
 	if err != nil {
 		return 0, err
@@ -115,20 +118,20 @@ func InsertUser(ctx context.Context, ex Ex, user *core.User) (int64, error) {
 func UpdateUserAdmin(ctx context.Context, ex Ex, user *core.User) error {
 	_, err := ex.ExecContext(ctx,
 		`update sys_user set account = ?, password_hash = ?, name = ?, unit = ?, unit_short = ?, phone = ?,
-			title = ?, role = ?, updated_at = ? where id = ?`,
+			title = ?, role = ?, updated_at = ? where id = ? and project_code = ?`,
 		user.Account, user.PasswordHash, user.Name, user.Unit, user.UnitShort, user.Phone, user.Title,
-		string(user.Role), user.UpdatedAt, user.ID)
+		string(user.Role), user.UpdatedAt, user.ID, projectCode(ctx))
 	return err
 }
 
 func UpdateUserEnabled(ctx context.Context, ex Ex, id int64, enabled bool, updatedAt time.Time) error {
-	_, err := ex.ExecContext(ctx, `update sys_user set enabled = ?, updated_at = ? where id = ?`,
-		enabled, updatedAt, id)
+	_, err := ex.ExecContext(ctx, `update sys_user set enabled = ?, updated_at = ? where id = ? and project_code = ?`,
+		enabled, updatedAt, id, projectCode(ctx))
 	return err
 }
 
 func DeleteUserByID(ctx context.Context, ex Ex, id int64) error {
-	_, err := ex.ExecContext(ctx, `delete from sys_user where id = ?`, id)
+	_, err := ex.ExecContext(ctx, `delete from sys_user where id = ? and project_code = ?`, id, projectCode(ctx))
 	return err
 }
 
@@ -138,9 +141,9 @@ func CountUserBusinessRefs(ctx context.Context, ex Ex, id int64) (int64, error) 
 	err := ex.QueryRowContext(ctx,
 		`select
 			(select count(*) from occupy_application
-			  where owner_id = ? or approver_id = ? or area_approver_id = ?)
-			+ (select count(*) from complaint where owner_id = ?)`,
-		id, id, id, id).Scan(&count)
+			  where project_code = ? and (owner_id = ? or approver_id = ? or area_approver_id = ?))
+			+ (select count(*) from complaint where project_code = ? and owner_id = ?)`,
+		projectCode(ctx), id, id, id, projectCode(ctx), id).Scan(&count)
 	return count, err
 }
 
@@ -151,9 +154,9 @@ func CountEnabledManagers(ctx context.Context, ex Ex, excludeID int64) (int64, e
 	err := ex.QueryRowContext(ctx,
 		`select count(*) from sys_user u
 		 left join sys_role r on r.code = u.role
-		 where u.enabled = true and u.id <> ?
+		 where u.project_code = ? and u.enabled = true and u.id <> ?
 		   and (u.role = ? or r.base_role = ?)`,
-		excludeID, string(core.RoleManager), string(core.RoleManager)).Scan(&count)
+		projectCode(ctx), excludeID, string(core.RoleManager), string(core.RoleManager)).Scan(&count)
 	return count, err
 }
 
@@ -421,7 +424,7 @@ func scanProcessNode(row interface{ Scan(...any) error }) (*core.ProcessNodeVO, 
 }
 
 func ListProcessNodes(ctx context.Context, ex Ex) ([]*core.ProcessNodeVO, error) {
-	rows, err := ex.QueryContext(ctx, processNodeSelect+` order by n.sort_no asc, n.id asc`)
+	rows, err := ex.QueryContext(ctx, processNodeSelect+` where n.project_code = ? order by n.sort_no asc, n.id asc`, projectCode(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -438,7 +441,7 @@ func ListProcessNodes(ctx context.Context, ex Ex) ([]*core.ProcessNodeVO, error)
 }
 
 func FindProcessNodeByID(ctx context.Context, ex Ex, id int64) (*core.ProcessNodeVO, error) {
-	node, err := scanProcessNode(ex.QueryRowContext(ctx, processNodeSelect+` where n.id = ?`, id))
+	node, err := scanProcessNode(ex.QueryRowContext(ctx, processNodeSelect+` where n.id = ? and n.project_code = ?`, id, projectCode(ctx)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -447,7 +450,7 @@ func FindProcessNodeByID(ctx context.Context, ex Ex, id int64) (*core.ProcessNod
 
 // FindProcessNodeByKey 按 node_key 读取流程节点（内置节点 key 固定）。
 func FindProcessNodeByKey(ctx context.Context, ex Ex, nodeKey string) (*core.ProcessNodeVO, error) {
-	node, err := scanProcessNode(ex.QueryRowContext(ctx, processNodeSelect+` where n.node_key = ?`, nodeKey))
+	node, err := scanProcessNode(ex.QueryRowContext(ctx, processNodeSelect+` where n.node_key = ? and n.project_code = ?`, nodeKey, projectCode(ctx)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -457,23 +460,23 @@ func FindProcessNodeByKey(ctx context.Context, ex Ex, nodeKey string) (*core.Pro
 func ProcessNodeNameExists(ctx context.Context, ex Ex, name string, excludeID int64) (bool, error) {
 	var count int
 	err := ex.QueryRowContext(ctx,
-		`select count(*) from process_node where lower(name) = lower(?) and id <> ?`,
-		strings.TrimSpace(name), excludeID).Scan(&count)
+		`select count(*) from process_node where project_code = ? and lower(name) = lower(?) and id <> ?`,
+		projectCode(ctx), strings.TrimSpace(name), excludeID).Scan(&count)
 	return count > 0, err
 }
 
 func NextProcessNodeSortNo(ctx context.Context, ex Ex) (int, error) {
 	var next int
-	err := ex.QueryRowContext(ctx, `select coalesce(max(sort_no), 0) + 1 from process_node`).Scan(&next)
+	err := ex.QueryRowContext(ctx, `select coalesce(max(sort_no), 0) + 1 from process_node where project_code = ?`, projectCode(ctx)).Scan(&next)
 	return next, err
 }
 
 func InsertProcessNode(ctx context.Context, ex Ex, node *core.ProcessNodeVO, now time.Time) (int64, error) {
 	res, err := ex.ExecContext(ctx,
-		`insert into process_node (node_key, name, node_type, before_status, approve_status, reject_status,
+		`insert into process_node (project_code, node_key, name, node_type, before_status, approve_status, reject_status,
 			role_code, description, enabled, builtin, sort_no, created_at, updated_at)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		node.NodeKey, node.Name, node.NodeType, node.BeforeStatus, node.ApproveStatus, node.RejectStatus,
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		projectCode(ctx), node.NodeKey, node.Name, node.NodeType, node.BeforeStatus, node.ApproveStatus, node.RejectStatus,
 		node.RoleCode, node.Description, node.Enabled, node.Builtin, node.SortNo, now, now)
 	if err != nil {
 		return 0, err
@@ -484,26 +487,26 @@ func InsertProcessNode(ctx context.Context, ex Ex, node *core.ProcessNodeVO, now
 func UpdateProcessNode(ctx context.Context, ex Ex, node *core.ProcessNodeVO, now time.Time) error {
 	_, err := ex.ExecContext(ctx,
 		`update process_node set name = ?, node_type = ?, before_status = ?, approve_status = ?, reject_status = ?,
-			role_code = ?, description = ?, enabled = ?, updated_at = ? where id = ?`,
+			role_code = ?, description = ?, enabled = ?, updated_at = ? where id = ? and project_code = ?`,
 		node.Name, node.NodeType, node.BeforeStatus, node.ApproveStatus, node.RejectStatus,
-		node.RoleCode, node.Description, node.Enabled, now, node.ID)
+		node.RoleCode, node.Description, node.Enabled, now, node.ID, projectCode(ctx))
 	return err
 }
 
 func UpdateProcessNodeEnabled(ctx context.Context, ex Ex, id int64, enabled bool, now time.Time) error {
-	_, err := ex.ExecContext(ctx, `update process_node set enabled = ?, updated_at = ? where id = ?`,
-		enabled, now, id)
+	_, err := ex.ExecContext(ctx, `update process_node set enabled = ?, updated_at = ? where id = ? and project_code = ?`,
+		enabled, now, id, projectCode(ctx))
 	return err
 }
 
 func UpdateProcessNodeSortNo(ctx context.Context, ex Ex, id int64, sortNo int, now time.Time) error {
-	_, err := ex.ExecContext(ctx, `update process_node set sort_no = ?, updated_at = ? where id = ?`,
-		sortNo, now, id)
+	_, err := ex.ExecContext(ctx, `update process_node set sort_no = ?, updated_at = ? where id = ? and project_code = ?`,
+		sortNo, now, id, projectCode(ctx))
 	return err
 }
 
 func DeleteProcessNode(ctx context.Context, ex Ex, id int64) error {
-	_, err := ex.ExecContext(ctx, `delete from process_node where id = ?`, id)
+	_, err := ex.ExecContext(ctx, `delete from process_node where id = ? and project_code = ?`, id, projectCode(ctx))
 	return err
 }
 
@@ -532,7 +535,7 @@ type MapVersionRow struct {
 func CountMapSnapshots(ctx context.Context, ex Ex, systemCode string) (int64, error) {
 	var total int64
 	err := ex.QueryRowContext(ctx,
-		`select count(*) from map_snapshot where system_code = ?`, systemCode).Scan(&total)
+		`select count(*) from map_snapshot where project_code = ? and system_code = ?`, projectCode(ctx), systemCode).Scan(&total)
 	return total, err
 }
 
@@ -544,7 +547,7 @@ func ListMapVersions(ctx context.Context, ex Ex, systemCode string) ([]*MapVersi
 			s.polygon_count, s.line_count, s.point_count, s.road_count, s.is_current,
 			(select p.picture_name from map_snapshot_picture p where p.snapshot_id = s.id order by p.id desc limit 1),
 			(select p.byte_size from map_snapshot_picture p where p.snapshot_id = s.id order by p.id desc limit 1)
-		 from map_snapshot s where s.system_code = ? order by s.id desc limit 100`, systemCode)
+		 from map_snapshot s where s.project_code = ? and s.system_code = ? order by s.id desc limit 100`, projectCode(ctx), systemCode)
 	if err != nil {
 		return nil, err
 	}
@@ -618,10 +621,10 @@ func scanMapSyncRecord(row interface{ Scan(...any) error }) (*MapSyncRecordRow, 
 
 func InsertMapSyncRecord(ctx context.Context, ex Ex, record *MapSyncRecordRow) (int64, error) {
 	res, err := ex.ExecContext(ctx,
-		`insert into map_sync_record (system_code, status, version_id, version_name, snapshot_id,
+		`insert into map_sync_record (project_code, system_code, status, version_id, version_name, snapshot_id,
 			operator_id, operator_name, message, duration_ms, started_at, finished_at)
-		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		record.SystemCode, record.Status, nullableID(record.VersionID), nullableString(record.VersionName),
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		projectCode(ctx), record.SystemCode, record.Status, nullableID(record.VersionID), nullableString(record.VersionName),
 		nullableID(record.SnapshotID), nullableID(record.OperatorID), record.OperatorName,
 		record.Message, record.DurationMs, record.StartedAt, nullableTime(record.FinishedAt))
 	if err != nil {
@@ -632,7 +635,7 @@ func InsertMapSyncRecord(ctx context.Context, ex Ex, record *MapSyncRecordRow) (
 
 func MapSyncRecords(ctx context.Context, ex Ex, page, size int) ([]*MapSyncRecordRow, int64, error) {
 	var total int64
-	if err := ex.QueryRowContext(ctx, `select count(*) from map_sync_record`).Scan(&total); err != nil {
+	if err := ex.QueryRowContext(ctx, `select count(*) from map_sync_record where project_code = ?`, projectCode(ctx)).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	list := make([]*MapSyncRecordRow, 0, size)
@@ -640,8 +643,8 @@ func MapSyncRecords(ctx context.Context, ex Ex, page, size int) ([]*MapSyncRecor
 		return list, total, nil
 	}
 	rows, err := ex.QueryContext(ctx,
-		`select `+mapSyncRecordColumns+` from map_sync_record
-		 order by started_at desc, id desc limit ? offset ?`, size, page*size)
+		`select `+mapSyncRecordColumns+` from map_sync_record where project_code = ?
+		 order by started_at desc, id desc limit ? offset ?`, projectCode(ctx), size, page*size)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -658,7 +661,7 @@ func MapSyncRecords(ctx context.Context, ex Ex, page, size int) ([]*MapSyncRecor
 
 func LatestMapSyncRecord(ctx context.Context, ex Ex) (*MapSyncRecordRow, error) {
 	record, err := scanMapSyncRecord(ex.QueryRowContext(ctx,
-		`select `+mapSyncRecordColumns+` from map_sync_record order by id desc limit 1`))
+		`select `+mapSyncRecordColumns+` from map_sync_record where project_code = ? order by id desc limit 1`, projectCode(ctx)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

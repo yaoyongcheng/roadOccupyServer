@@ -169,7 +169,9 @@ func (a ApprovalAction) Label() string {
 /* --------------------------------- 实体 --------------------------------- */
 
 type User struct {
-	ID           int64
+	ID int64
+	// ProjectCode 账号归属项目（默认项目为 chuneng2）；账号只能在归属项目内使用。
+	ProjectCode  string
 	Account      string
 	PasswordHash string
 	Name         string
@@ -199,6 +201,10 @@ type Road struct {
 	BuildingName string
 	// NameSource 路名来源：source=源系统注记 / building=按最近建筑生成 / fallback=未绑定，保留兜底名
 	NameSource string
+	// ParentFeatureID 分段道路所属原始道路的 feature_id；空表示原始道路（非分段）。
+	ParentFeatureID string
+	// SegmentNo 分段序号（从 1 开始，按原道路走向）；0 表示原始道路。
+	SegmentNo int
 }
 
 type Application struct {
@@ -348,14 +354,15 @@ func (a *Application) TypeOn(featureID string) (OccupyType, bool) {
 
 // Principal 登录用户上下文。
 type Principal struct {
-	ID        int64
-	Account   string
-	Name      string
-	Unit      string
-	UnitShort string
-	Phone     string
-	Title     string
-	Role      Role
+	ID          int64
+	ProjectCode string
+	Account     string
+	Name        string
+	Unit        string
+	UnitShort   string
+	Phone       string
+	Title       string
+	Role        Role
 }
 
 func (p *Principal) IsManager() bool { return p != nil && p.Role == RoleManager }

@@ -35,10 +35,10 @@ func ListApplicationFieldHistory(ctx context.Context, ex Ex, ownerID int64, limi
 		// column 均为本文件内部固定列名，不接受外部输入
 		rows, err := ex.QueryContext(ctx,
 			`select `+column+` from occupy_application
-			 where owner_id = ? and trim(`+column+`) <> ''
+			 where project_code = ? and owner_id = ? and trim(`+column+`) <> ''
 			 group by `+column+`
 			 order by max(updated_at) desc, max(id) desc
-			 limit ?`, ownerID, limit)
+			 limit ?`, projectCode(ctx), ownerID, limit)
 		if err != nil {
 			return nil, err
 		}
